@@ -2,7 +2,13 @@
 import os
 import io
 import re
+import copy
+import datetime
 import difflib
+import json
+import hashlib
+import shutil
+import tempfile
 import traceback
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -15,65 +21,17 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 from docx import Document
 from docx.shared import Inches
+from docx.oxml.ns import qn
+from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
 import config
+import google_earth
+import outlook_mail
 
 
 class ReportAutomationError(Exception):
     """Custom exception to pinpoint missing files, sheets, or columns."""
     pass
-
-
-# ==========================================
-# AUTO-PERSIST NEW ALIAS INTO config.py
-# ==========================================
-def persist_alias_to_config(config_section: str, key_name: str, new_alias: str) -> bool:
-    """
-    Safely appends a newly selected column alias into config.py so future runs
-    recognize it automatically without prompting again.
-    """
-    config_path = os.path.abspath(config.__file__)
-    if not os.path.exists(config_path):
-        return False
-
-    try:
-        with open(config_path, "r", encoding="utf-8") as f:
-            content = f.read()
-
-        # Match `"key_name": [ ... ]` or `"key_name": "single_val"`
-        list_pattern = re.compile(
-            rf'("{re.escape(key_name)}"\s*:\s*\[)([^\]]*)(\])',
-            re.MULTILINE
-        )
-        match = list_pattern.search(content)
-        if match:
-            inner = match.group(2).strip()
-            escaped_alias = new_alias.replace('"', '\\"')
-            if f'"{escaped_alias}"' in inner:
-                return True
-            updated_inner = f'{inner}, "{escaped_alias}"' if inner else f'"{escaped_alias}"'
-            new_content = content[:match.start()] + match.group(1) + updated_inner + match.group(3) + content[match.end():]
-            with open(config_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
-            return True
-
-        str_pattern = re.compile(
-            rf'("{re.escape(key_name)}"\s*:\s*)("[^"]*")',
-            re.MULTILINE
-        )
-        str_match = str_pattern.search(content)
-        if str_match:
-            existing_val = str_match.group(2)
-            escaped_alias = new_alias.replace('"', '\\"')
-            replacement = f'{str_match.group(1)}[{existing_val}, "{escaped_alias}"]'
-            new_content = content[:str_match.start()] + replacement + content[str_match.end():]
-            with open(config_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
-            return True
-
-    except Exception:
-        return False
-    return False
 
 
 # ==========================================
@@ -139,7 +97,7 @@ def prompt_user_for_column(
     save_var = tk.BooleanVar(value=True)
     tk.Checkbutton(
         dialog,
-        text="Remember this column name in config.py for future runs",
+        text="Remember this column name for future runs (learned_aliases.json)",
         variable=save_var,
         font=("Segoe UI", 9, "bold"),
         fg="#0F5C7E"
@@ -164,6 +122,94 @@ def prompt_user_for_column(
 
 
 # ==========================================
+# REVIEW WINDOW: confirm guessed sheet / column names before generating
+# ==========================================
+_SECTION_LABELS = {"WEEKLY_CONFIG": "Weekly OSS", "DT_CONFIG": "Drive Test", "GOOGLE_EARTH": "Google Earth (DT)"}
+
+
+def _guess_title(g: dict) -> str:
+    if g["type"] == "sheet":
+        what = "the Weekly OSS sheet" if g["section"] == "WEEKLY_CONFIG" else f"the '{g['key']}' sheet"
+        return f"{_SECTION_LABELS.get(g['section'], g['section'])}: {what}"
+    title = config.WEEKLY_CONFIG.get("metric_titles", {}).get(g["key"]) if g["section"] == "WEEKLY_CONFIG" else None
+    label = f"'{g['key']}'" + (f" ({title})" if title else "")
+    return f"{_SECTION_LABELS.get(g['section'], g['section'])}: column {label} on sheet '{g['sheet']}'"
+
+
+def review_match_guesses(parent_root, guesses: list):
+    """
+    One window listing every guessed sheet/column. Each row has a dropdown preset to the guess:
+    keep it (accept) or pick the right one. 'Save & Continue' saves them all to learned_aliases.json.
+    Returns [(guess, chosen name)] or None if cancelled.
+    """
+    win = tk.Toplevel(parent_root)
+    win.title("Confirm New Sheet / Column Names")
+    win.geometry("940x560")
+    win.transient(parent_root)
+    win.grab_set()
+    tk.Label(win, justify="left", anchor="w", font=("Segoe UI", 9), wraplength=900,
+             text="These names are not in your lists yet. Check each one: keep the suggestion if it is right, "
+                  "or pick the correct one from the dropdown.\nEverything you confirm is saved to "
+                  "learned_aliases.json, so next time it is matched without asking.").pack(fill="x", padx=12, pady=8)
+
+    outer = tk.Frame(win)
+    outer.pack(fill="both", expand=True, padx=12)
+    canvas = tk.Canvas(outer, highlightthickness=0)
+    bar = tk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+    rows = tk.Frame(canvas)
+    rows.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+    canvas.create_window((0, 0), window=rows, anchor="nw")
+    canvas.configure(yscrollcommand=bar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    bar.pack(side="right", fill="y")
+    # Scroll this list only ('break' keeps the main window's wheel handler from also firing)
+    win.bind("<MouseWheel>", lambda e: (canvas.yview_scroll(int(-e.delta / 120), "units"), "break")[1])
+
+    choice_vars = []
+    for g in guesses:
+        box = tk.Frame(rows, bd=1, relief="groove", padx=8, pady=6)
+        box.pack(fill="x", pady=4)
+        tk.Label(box, text=_guess_title(g), font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
+        known = (sheet_names_for(g["section"], g["key"]) if g["type"] == "sheet"
+                 else config_alias_list(g["section"], g["key"]))
+        tk.Label(box, anchor="w", justify="left", fg="#555555", font=("Segoe UI", 8), wraplength=880,
+                 text=f"Your names: {', '.join(repr(n) for n in known)}\nFile(s): {', '.join(g['files'])}").pack(fill="x")
+        line = tk.Frame(box)
+        line.pack(fill="x", pady=(4, 0))
+        if g["guess"]:
+            tk.Label(line, text="Suggested →", fg="#B25900", font=("Segoe UI", 9)).pack(side="left")
+        else:
+            tk.Label(line, text="No match found - pick one →", fg="red", font=("Segoe UI", 9)).pack(side="left")
+        var = tk.StringVar(value=g["guess"])
+        cb = ttk.Combobox(line, textvariable=var, values=g["options"], state="readonly", width=70)
+        cb.pack(side="left", padx=6)
+        # The wheel must scroll the list, never silently change a choice
+        cb.bind("<MouseWheel>", lambda e: (canvas.yview_scroll(int(-e.delta / 120), "units"), "break")[1])
+        choice_vars.append(var)
+
+    result = {"value": None}
+    btns = tk.Frame(win)
+    btns.pack(fill="x", padx=12, pady=8)
+
+    def confirm():
+        missing = [_guess_title(g) for g, v in zip(guesses, choice_vars) if not v.get()]
+        if missing:
+            messagebox.showwarning("Pick a Name", "Please pick a name for:\n\n" + "\n".join(missing), parent=win)
+            return
+        result["value"] = [(g, v.get()) for g, v in zip(guesses, choice_vars)]
+        win.destroy()
+
+    tk.Button(btns, text="Cancel", command=win.destroy, padx=12).pack(side="right")
+    tk.Button(btns, text="Save & Continue", command=confirm, bg="#0F5C7E", fg="white",
+              font=("Segoe UI", 9, "bold"), padx=12).pack(side="right", padx=8)
+    parent_root.wait_window(win)
+    if result["value"]:
+        for g, name in result["value"]:
+            learn_name("sheets" if g["type"] == "sheet" else "columns", g["section"], g["key"], name)
+    return result["value"]
+
+
+# ==========================================
 # RESILIENT SHEET & 4-TIER COLUMN RESOLVERS
 # ==========================================
 def match_default_sheet(available_sheets: list, target_name: str) -> str:
@@ -179,6 +225,41 @@ def match_default_sheet(available_sheets: list, target_name: str) -> str:
     return available_sheets[0] if available_sheets else ""
 
 
+def _match_exact(aliases: list, cols: list):
+    """Tier 1 helper: exact, then case/whitespace-insensitive. Returns (position, alias) or None."""
+    for alias in aliases:
+        if alias in cols:
+            return cols.index(alias), alias
+        alias_norm = alias.strip().lower()
+        for i, c in enumerate(cols):
+            if c and c.strip().lower() == alias_norm:
+                return i, alias
+    return None
+
+
+def _match_fuzzy(aliases: list, cols: list, cutoff: float):
+    """Tier 2 helper: substring LIKE '%alias%', then difflib similarity. Returns (position, alias, method) or None."""
+    # Substring / SQL LIKE '%alias%'
+    for alias in aliases:
+        alias_norm = alias.strip().lower()
+        sub_hits = [i for i, c in enumerate(cols) if c and alias_norm in c.strip().lower()]
+        if sub_hits:
+            return min(sub_hits, key=lambda i: len(cols[i])), alias, "LIKE"
+
+    # difflib similarity (raw, then normalized)
+    valid = [(i, c) for i, c in enumerate(cols) if c]
+    raw_names = [c for _, c in valid]
+    norm_names = [c.strip().lower() for _, c in valid]
+    for alias in aliases:
+        close = difflib.get_close_matches(alias, raw_names, n=1, cutoff=cutoff)
+        if close:
+            return valid[raw_names.index(close[0])][0], alias, "fuzzy"
+        close = difflib.get_close_matches(alias.strip().lower(), norm_names, n=1, cutoff=cutoff)
+        if close:
+            return valid[norm_names.index(close[0])][0], alias, "fuzzy"
+    return None
+
+
 def resolve_columns(
     df: pd.DataFrame,
     required_items: dict,
@@ -190,10 +271,15 @@ def resolve_columns(
 ) -> dict:
     """
     Resolves {logical_key: single_str_or_list_of_aliases} against actual DataFrame columns:
-      Tier 1: Exact or case/whitespace-insensitive match against any alias
-      Tier 2: Substring / SQL LIKE '%alias%' match against any alias (logs warning)
-      Tier 3: Fuzzy similarity match via difflib (logs warning)
-      Tier 4: Interactive GUI column picker + optional auto-save to config.py
+      Tier 1:  Exact or case/whitespace-insensitive match against any alias (header row 1)
+      Tier 1b: Same as Tier 1, but against header row 2 (Excel row 2 = df.iloc[0])
+      Tier 2:  Substring LIKE '%alias%' then difflib fuzzy match (header row 1, logs warning)
+      Tier 2b: Same as Tier 2, but against header row 2 (logs warning)
+      Tier 3:  Interactive GUI column picker + optional auto-save to config.py
+
+    NOTE: If any column is resolved from header row 2, `df` is modified IN PLACE:
+    the row-2 header line is dropped from the data and columns are renamed, so
+    callers can keep using the same `df` with the returned column names.
     """
     match_cfg = getattr(config, "COLUMN_MATCHING", {})
     enable_fuzzy = match_cfg.get("enable_fuzzy", True)
@@ -201,88 +287,90 @@ def resolve_columns(
     prompt_on_missing = match_cfg.get("prompt_on_missing", True)
 
     df.columns = [str(c) for c in df.columns]
-    actual_cols = list(df.columns)
-    norm_lookup = {c.strip().lower(): c for c in actual_cols}
+    row1_cols = list(df.columns)
+    # Excel row 2 is the first data row once pandas has consumed row 1 as the header
+    row2_cols = [str(v).strip() if pd.notna(v) else "" for v in df.iloc[0]] if len(df) > 0 else []
 
-    resolved_map = {}
+    tag = f"[{file_label} | {sheet_name}]"
+    matches = {}  # logical_key -> (header_row, column_position)
 
     for logical_key, alias_spec in required_items.items():
         aliases = alias_spec if isinstance(alias_spec, list) else [alias_spec]
-        matched_col = None
 
-        # Tier 1: Exact / case-insensitive match across all aliases
-        for alias in aliases:
-            if alias in actual_cols:
-                matched_col = alias
-                break
-            alias_norm = alias.strip().lower()
-            if alias_norm in norm_lookup:
-                matched_col = norm_lookup[alias_norm]
-                break
-
-        if matched_col:
-            resolved_map[logical_key] = matched_col
+        # Tier 1: exact on row 1
+        hit = _match_exact(aliases, row1_cols)
+        if hit:
+            matches[logical_key] = (1, hit[0])
             continue
 
-        # Tier 2: Substring / SQL LIKE '%alias%' across all aliases
+        # Tier 1b: exact on row 2
+        hit = _match_exact(aliases, row2_cols)
+        if hit:  # a known name, just in header row 2 (title row above it): nothing to report
+            matches[logical_key] = (2, hit[0])
+            continue
+
         if enable_fuzzy:
-            for alias in aliases:
-                alias_norm = alias.strip().lower()
-                sub_hits = [c for c in actual_cols if alias_norm in c.strip().lower()]
-                if sub_hits:
-                    matched_col = min(sub_hits, key=len)
-                    warnings_list.append(
-                        f"[{file_label} | {sheet_name}] '{logical_key}' matched via LIKE '{alias}' -> '{matched_col}'"
-                    )
-                    break
+            # Tier 2: LIKE / fuzzy on row 1
+            hit = _match_fuzzy(aliases, row1_cols, cutoff)
+            if hit:
+                matches[logical_key] = (1, hit[0])
+                warnings_list.append(
+                    f"{tag} '{logical_key}' matched via {hit[2]} '{hit[1]}' -> '{row1_cols[hit[0]]}'"
+                )
+                continue
 
-        if matched_col:
-            resolved_map[logical_key] = matched_col
-            continue
+            # Tier 2b: LIKE / fuzzy on row 2
+            hit = _match_fuzzy(aliases, row2_cols, cutoff)
+            if hit:
+                matches[logical_key] = (2, hit[0])
+                warnings_list.append(
+                    f"{tag} '{logical_key}' matched via {hit[2]} '{hit[1]}' -> '{row2_cols[hit[0]]}' in header ROW 2"
+                )
+                continue
 
-        # Tier 3: Fuzzy string similarity across all aliases
-        if enable_fuzzy:
-            for alias in aliases:
-                close_hits = difflib.get_close_matches(alias, actual_cols, n=1, cutoff=cutoff)
-                if not close_hits:
-                    norm_close = difflib.get_close_matches(alias.strip().lower(), list(norm_lookup.keys()), n=1, cutoff=cutoff)
-                    if norm_close:
-                        close_hits = [norm_lookup[norm_close[0]]]
-                if close_hits:
-                    matched_col = close_hits[0]
-                    warnings_list.append(
-                        f"[{file_label} | {sheet_name}] '{logical_key}' matched via fuzzy '{alias}' -> '{matched_col}'"
-                    )
-                    break
-
-        if matched_col:
-            resolved_map[logical_key] = matched_col
-            continue
-
-        # Tier 4: Interactive User Selection Popup
+        # Tier 3: Interactive User Selection Popup
         if prompt_on_missing and parent_root is not None:
             chosen_col, should_save = prompt_user_for_column(
-                parent_root, file_label, sheet_name, logical_key, aliases, actual_cols
+                parent_root, file_label, sheet_name, logical_key, aliases, row1_cols
             )
             if chosen_col:
-                resolved_map[logical_key] = chosen_col
-                # Update in-memory config immediately for current session
-                if isinstance(alias_spec, list):
-                    alias_spec.append(chosen_col)
+                matches[logical_key] = (1, row1_cols.index(chosen_col))
+                if isinstance(alias_spec, list) and chosen_col not in alias_spec:
+                    alias_spec.append(chosen_col)  # this session
                 saved_msg = ""
-                if should_save and persist_alias_to_config(config_section, logical_key, chosen_col):
-                    saved_msg = " (saved to config.py)"
+                if should_save and learn_name("columns", config_section, logical_key, chosen_col):
+                    saved_msg = " (saved to learned_aliases.json)"
                 warnings_list.append(
-                    f"[{file_label} | {sheet_name}] '{logical_key}' manually mapped -> '{chosen_col}'{saved_msg}"
+                    f"{tag} '{logical_key}' manually mapped -> '{chosen_col}'{saved_msg}"
                 )
                 continue
 
         raise ReportAutomationError(
             f"[{file_label} -> Sheet '{sheet_name}'] Could not find column for '{logical_key}' "
-            f"(tried: {aliases}).\nAvailable columns found: {actual_cols}"
+            f"(tried: {aliases}).\nAvailable columns found (row 1): {row1_cols}"
+            f"\nAvailable columns found (row 2): {[c for c in row2_cols if c]}"
         )
 
-    return resolved_map
+    # All matched on row 1 -> nothing to restructure
+    if all(row == 1 for row, _ in matches.values()):
+        return {k: row1_cols[pos] for k, (_, pos) in matches.items()}
+
+    # Header lives (at least partly) in row 2: build new column names, drop the header row from data.
+    row1_positions = {pos for row, pos in matches.values() if row == 1}
+    new_cols, seen = [], {}
+    for i, r1 in enumerate(row1_cols):
+        name = r1 if (i in row1_positions or not row2_cols[i]) else row2_cols[i]
+        if name in seen:  # keep column names unique
+            seen[name] += 1
+            name = f"{name}.{seen[name]}"
+        else:
+            seen[name] = 0
+        new_cols.append(name)
+
+    df.drop(index=df.index[0], inplace=True)  # header lives in row 2 (normal for files with a title row)
+    df.columns = new_cols
+
+    return {k: new_cols[pos] for k, (_, pos) in matches.items()}
 
 
 # ==========================================
@@ -332,7 +420,7 @@ def generate_weekly_charts(weekly_path: str, selected_sheet: str, warnings_list:
             .sort_values(by=date_col)
         )
 
-        x_labels = [f"{d.month}/{d.day}/{d.year}" for d in grouped[date_col]]
+        x_labels = [f"{d.day}/{d.month}/{d.year}" for d in grouped[date_col]]
         y_vals = grouped[metric_col].values
 
         metric_pretty_name = cfg["metric_titles"].get(metric_key, metric_key)
@@ -570,7 +658,908 @@ def replace_in_paragraph(paragraph, text_map: dict, image_map: dict, img_width: 
                         r.text = ""
 
 
-def populate_word_template(word_path: str, output_path: str, text_map: dict, image_map: dict):
+# ==========================================
+# GOOGLE EARTH: 2G DRIVE TEST POINTS EXPORT
+# ==========================================
+def _fmt_date(v) -> str:
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return ""
+    if isinstance(v, (datetime.datetime, datetime.date, pd.Timestamp)):
+        return f"{v.day}/{v.month}/{v.year}"  # Day first
+    return str(v).strip()
+
+
+def _fmt_time(v) -> str:
+    if v is None or (not isinstance(v, str) and pd.isna(v)):
+        return ""
+    if isinstance(v, (datetime.datetime, datetime.time, pd.Timestamp)):
+        return v.strftime("%H:%M:%S")
+    return str(v).strip()
+
+
+def extract_2g_points(dt_path: str, sheet_name: str, warnings_list: list, parent_root=None) -> pd.DataFrame:
+    """
+    Reads Time, Date, Latitude, Longitude and RxLev from the DT 2G sheet (same 3-tier column matching).
+    Returns a clean DataFrame (rows without valid coordinates removed), keeping the original column names.
+    """
+    file_label = os.path.basename(dt_path)
+    df = pd.read_excel(dt_path, sheet_name=sheet_name)
+    items = dict(config.GOOGLE_EARTH["columns"])
+    items["rx_2g_val"] = config.DT_CONFIG["columns"]["rx_2g_val"]
+    cmap = resolve_columns(df, items, sheet_name, file_label, warnings_list, parent_root, "GOOGLE_EARTH")
+
+    lat = pd.to_numeric(df[cmap["gps_lat"]], errors="coerce")
+    lon = pd.to_numeric(df[cmap["gps_lon"]], errors="coerce")
+    out = pd.DataFrame({
+        cmap["gps_time"]: df[cmap["gps_time"]].map(_fmt_time),
+        cmap["gps_date"]: df[cmap["gps_date"]].map(_fmt_date),
+        cmap["gps_lat"]: lat,
+        cmap["gps_lon"]: lon,
+        cmap["rx_2g_val"]: pd.to_numeric(df[cmap["rx_2g_val"]], errors="coerce").round(2),
+    })
+    valid = lat.between(-90, 90) & lon.between(-180, 180) & ~((lat == 0) & (lon == 0))
+    out = out[valid].reset_index(drop=True)
+    if out.empty:
+        raise ReportAutomationError(f"[{file_label} -> Sheet '{sheet_name}'] No rows with valid Latitude/Longitude found.")
+    out.attrs["colmap"] = cmap
+    return out
+
+
+def detect_drive_test_year(points_df: pd.DataFrame):
+    """
+    Year of the drive test, read from the Date column (normally a single day).
+    Returns (year_str_or_None, note_or_None).
+    """
+    dates = points_df[points_df.attrs["colmap"]["gps_date"]].astype(str)
+    years = dates.str.extract(r"\b((?:19|20)\d{2})\b", expand=False).dropna()
+    if years.empty:
+        return None, "No year found in the Date column - year not added to the .txt name."
+    counts = years.value_counts()
+    year = counts.index[0]
+    if len(counts) > 1:
+        found = ", ".join(f"{y} ({n} rows)" for y, n in counts.items())
+        return year, f"Date column has several years: {found} - used {year}."
+    return year, None
+
+
+def strip_ordinal_phrase(name: str) -> str:
+    """'قرية الطرفة (السنة الثالثة)' -> 'قرية الطرفة' (removes the year ordinal and its 'السنة' word / brackets)."""
+    hit = find_ordinal(name)
+    if not hit:
+        return name.strip()
+    (s, e), _, _ = hit
+    m = re.search(rf"[\(\[\-–_\s]*(?:[{ARABIC_CHARS}]*سن[ةه]\s+)?$", name[:s])
+    start = m.start() if m else s
+    rest = re.sub(r"^\s*[\)\]]", "", name[e:])
+    return (name[:start] + rest).strip(" -_–")
+
+
+def txt_export_name(folder_name: str, year, ordinal_idx=None) -> str:
+    """
+    Name of the drive-test point set: '<folder name> السنة الثانية.txt' when the report year is known
+    (two years' drive tests can fall in the same calendar year), else '<folder name> <year>.txt'.
+    """
+    if ordinal_idx is not None:
+        return f"{strip_ordinal_phrase(folder_name)} السنة {config.PREVIOUS_REPORT['ordinals'][ordinal_idx]}.txt"
+    if year and not folder_name.strip().endswith(year):
+        return f"{folder_name} {year}.txt"
+    return f"{folder_name}.txt"
+
+
+def points_to_records(points_df: pd.DataFrame) -> list:
+    cmap = points_df.attrs["colmap"]
+    return [
+        {"lat": float(r[cmap["gps_lat"]]), "lon": float(r[cmap["gps_lon"]]),
+         "rx": None if pd.isna(r[cmap["rx_2g_val"]]) else float(r[cmap["rx_2g_val"]]),
+         "time": r[cmap["gps_time"]], "date": r[cmap["gps_date"]]}
+        for _, r in points_df.iterrows()
+    ]
+
+
+# ==========================================
+# USER SETTINGS (remembered between sessions)
+# ==========================================
+SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "user_settings.json")
+
+
+def load_user_settings() -> dict:
+    try:
+        with open(SETTINGS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_user_setting(key: str, value) -> None:
+    settings = load_user_settings()
+    settings[key] = value
+    try:
+        with open(SETTINGS_PATH, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+    except OSError:
+        pass  # Non-critical: app still works, path just won't be remembered
+
+
+# ==========================================
+# LEARNED SHEET / COLUMN NAMES (confirmed by the user, merged on top of config.py)
+# ==========================================
+# learned_aliases.json: {"columns": {"DT_CONFIG": {"setup_val": ["..."]}}, "sheets": {"DT_CONFIG": {"setup_time": ["..."]}}}
+LEARNED_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "learned_aliases.json")
+
+
+def _load_learned() -> dict:
+    try:
+        with open(LEARNED_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _column_section(section: str, key: str) -> str:
+    """The Google Earth export also reads the DT 'rx_2g_val' column, which lives in DT_CONFIG."""
+    if section == "GOOGLE_EARTH" and key not in config.GOOGLE_EARTH["columns"]:
+        return "DT_CONFIG"
+    return section
+
+
+def config_alias_list(section: str, key: str) -> list:
+    """The (live) list of known column names in config for a column key. Single strings become lists."""
+    section = _column_section(section, key)
+    cfg = getattr(config, section)
+    if section == "WEEKLY_CONFIG":
+        holder = cfg if key in ("date_col", "network_col") else cfg.setdefault("column_aliases", {})
+        holder.setdefault(key, [key])
+    else:
+        holder = cfg["columns"]
+    if not isinstance(holder[key], list):
+        holder[key] = [holder[key]]
+    return holder[key]
+
+
+def sheet_names_for(section: str, key: str) -> list:
+    """Known names of a sheet: the config.py name, then the learned ones."""
+    cfg = getattr(config, section)
+    base = cfg["sheet_name"] if section == "WEEKLY_CONFIG" else cfg["sheets"][key]
+    learned = _load_learned().get("sheets", {}).get(section, {}).get(key, [])
+    return [base] + [n for n in learned if n != base]
+
+
+def _apply_learned_columns():
+    for section, keys in _load_learned().get("columns", {}).items():
+        for key, names in keys.items():
+            try:
+                lst = config_alias_list(section, key)
+            except (AttributeError, KeyError):
+                continue
+            lst += [n for n in names if n not in lst]
+
+
+def learn_name(kind: str, section: str, key: str, name: str) -> bool:
+    """Saves a confirmed sheet/column name (kind 'sheets' or 'columns') to learned_aliases.json + memory."""
+    if kind == "columns":
+        section = _column_section(section, key)
+    data = _load_learned()
+    names = data.setdefault(kind, {}).setdefault(section, {}).setdefault(key, [])
+    if name not in names:
+        names.append(name)
+    if kind == "columns":
+        lst = config_alias_list(section, key)
+        if name not in lst:
+            lst.append(name)
+    try:
+        with open(LEARNED_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        return True
+    except OSError:
+        return False
+
+
+_apply_learned_columns()
+
+
+def _sheet_known(sheet: str, names: list) -> bool:
+    return sheet.strip().lower() in {n.strip().lower() for n in names}
+
+
+def match_sheet(available: list, section: str, key: str):
+    """Returns (sheet, exact): a known (config / learned) name, else the closest guess."""
+    names = sheet_names_for(section, key)
+    for n in names:
+        for s in available:
+            if s.strip().lower() == n.strip().lower():
+                return s, True
+    return match_default_sheet(available, names[0]), False
+
+
+# Columns checked on each sheet: (sheet section, sheet key) -> [(column section, column key)]
+def _weekly_column_keys() -> list:
+    cfg = config.WEEKLY_CONFIG
+    keys = ["date_col", "network_col"] + [k for k, _, _, _ in cfg["charts"].values()]
+    return [("WEEKLY_CONFIG", k) for k in dict.fromkeys(keys)]
+
+
+def match_checks(weekly=None, weekly_sheet=None, dt=None, dt_sheets=None, metrics=True, ge=True) -> list:
+    """
+    Builds the list of sheets/columns to check: [(path, sheet section, sheet key, sheet or None, [(sec, key)])].
+    Sheet None = picked automatically (match_sheet).
+    """
+    checks = []
+    if weekly:
+        checks.append((weekly, "WEEKLY_CONFIG", "sheet_name", weekly_sheet, _weekly_column_keys()))
+    if dt:
+        for key, col_keys in DT_SHEET_COLUMNS.items():
+            cols = [("DT_CONFIG", c) for c in col_keys] if metrics else []
+            if key == "rx_2g" and ge:
+                cols += [("GOOGLE_EARTH", c) for c in config.GOOGLE_EARTH["columns"]]
+                if not metrics:
+                    cols.append(("DT_CONFIG", "rx_2g_val"))
+            if cols:
+                checks.append((dt, "DT_CONFIG", key, (dt_sheets or {}).get(key), cols))
+    return checks
+
+
+def find_match_guesses(checks: list) -> list:
+    """
+    Reads only the header rows (1 and 2) and returns every sheet/column that is NOT a known name:
+    [{type: 'sheet'|'column', section, key, sheet_key, files, sheet, guess, options}]. Same guesses are grouped.
+    """
+    match_cfg = getattr(config, "COLUMN_MATCHING", {})
+    enable_fuzzy = match_cfg.get("enable_fuzzy", True)
+    cutoff = match_cfg.get("similarity_cutoff", 0.65)
+    groups = {}
+
+    def add(kind, section, key, sheet_key, path, sheet, guess, options):
+        g = groups.setdefault((kind, section, key, guess), {
+            "type": kind, "section": section, "key": key, "sheet_key": sheet_key, "files": [],
+            "sheet": sheet, "guess": guess, "options": []})
+        if os.path.basename(path) not in g["files"]:
+            g["files"].append(os.path.basename(path))
+        g["options"] += [o for o in options if o not in g["options"]]
+
+    books = {}
+    for path, s_section, s_key, sheet, col_keys in checks:
+        try:
+            xls = books.get(path) or books.setdefault(path, pd.ExcelFile(path))
+        except Exception:
+            continue
+        if sheet is None:
+            sheet, exact = match_sheet(xls.sheet_names, s_section, s_key)
+        else:
+            exact = _sheet_known(sheet, sheet_names_for(s_section, s_key))
+        if not exact:
+            add("sheet", s_section, s_key, s_key, path, sheet, sheet, xls.sheet_names)
+        try:
+            head = pd.read_excel(xls, sheet_name=sheet, nrows=1)
+        except Exception:
+            continue
+        row1 = [str(c) for c in head.columns]
+        row2 = [str(v).strip() if pd.notna(v) else "" for v in head.iloc[0]] if len(head) else []
+        named1 = [c for c in row1 if c.strip() and not c.startswith("Unnamed:")]
+        # Row 1 is just a title (one cell, the rest 'Unnamed')? Then the real header is row 2; else row 2 is data.
+        options = list(dict.fromkeys(named1 if len(named1) > 1 else named1 + [c for c in row2 if c]))
+        for c_section, c_key in col_keys:
+            aliases = config_alias_list(c_section, c_key)
+            if _match_exact(aliases, row1) or _match_exact(aliases, row2):
+                continue
+            guess = ""
+            if enable_fuzzy:
+                hit1 = _match_fuzzy(aliases, row1, cutoff)
+                hit = hit1 or _match_fuzzy(aliases, row2, cutoff)
+                if hit:
+                    guess = (row1 if hit1 else row2)[hit[0]]
+            add("column", c_section, c_key, s_key, path, sheet, guess, options)
+    return list(groups.values())
+
+
+# ==========================================
+# DRIVE TEST FILE AUTO-DETECTION & OUTPUT NAMING
+# ==========================================
+# Which DT column keys live on which DT sheet (mirrors extract_dt_metrics)
+DT_SHEET_COLUMNS = {
+    "cdr_cbr":    ["attempt", "setup", "established", "end"],
+    "rx_2g":      ["rx_2g_val"],
+    "rx_3g":      ["rx_3g_val"],
+    "data_exp":   ["http_start", "http_end", "post_start", "post_end"],
+    "setup_time": ["setup_val"],
+    "polqa":      ["polqa_val"],
+}
+DT_MIN_SHEET_RATIO = 0.6    # >= 60% of expected DT sheets must be found
+DT_MIN_COLUMN_RATIO = 0.6   # >= 60% of expected DT columns must be found in those sheets
+
+
+def _find_sheet_strict(available_sheets: list, target_name: str):
+    """Like match_default_sheet, but returns None instead of falling back to the first sheet.
+    target_name can be a list of known names (config + learned): exact matches on any of them come first."""
+    names = target_name if isinstance(target_name, list) else [target_name]
+    for n in names:
+        for s in available_sheets:
+            if s.strip().lower() == n.strip().lower():
+                return s
+    target_norm = names[0].strip().lower()
+    norm_map = {s.strip().lower(): s for s in available_sheets}
+    close = difflib.get_close_matches(target_norm, list(norm_map.keys()), n=1, cutoff=0.75)
+    return norm_map[close[0]] if close else None
+
+
+def score_dt_candidate(path: str) -> float:
+    """
+    Silently checks whether an Excel file looks like a Drive Test report
+    (sheet names + header names in row 1 or 2). Returns a 0..1 score, or 0 if it fails the thresholds.
+    """
+    cfg = config.DT_CONFIG
+    try:
+        xls = pd.ExcelFile(path)
+    except Exception:
+        return 0.0
+
+    found_sheets = {}
+    for key in cfg["sheets"]:
+        s = _find_sheet_strict(xls.sheet_names, sheet_names_for("DT_CONFIG", key))
+        if s:
+            found_sheets[key] = s
+    sheet_ratio = len(found_sheets) / len(cfg["sheets"])
+    if sheet_ratio < DT_MIN_SHEET_RATIO:
+        return 0.0
+
+    total_cols, found_cols = 0, 0
+    for key, col_keys in DT_SHEET_COLUMNS.items():
+        total_cols += len(col_keys)
+        if key not in found_sheets:
+            continue
+        try:
+            head = pd.read_excel(xls, sheet_name=found_sheets[key], nrows=1)
+        except Exception:
+            continue
+        headers = [str(c).strip().lower() for c in head.columns]
+        if len(head) > 0:  # header row 2 candidates
+            headers += [str(v).strip().lower() for v in head.iloc[0] if pd.notna(v)]
+        for ck in col_keys:
+            spec = cfg["columns"][ck]
+            aliases = spec if isinstance(spec, list) else [spec]
+            if any(a.strip().lower() in h for a in aliases for h in headers if h):
+                found_cols += 1
+    col_ratio = found_cols / total_cols if total_cols else 0.0
+    if col_ratio < DT_MIN_COLUMN_RATIO:
+        return 0.0
+    return (sheet_ratio + col_ratio) / 2.0
+
+
+def find_dt_file_near(weekly_path: str):
+    """Looks for the Drive Test Excel file in the same folder as the Weekly file. Returns (path, n_candidates)."""
+    folder = os.path.dirname(os.path.abspath(weekly_path))
+    weekly_abs = os.path.normcase(os.path.abspath(weekly_path))
+    candidates = [
+        os.path.join(folder, f) for f in os.listdir(folder)
+        if f.lower().endswith((".xlsx", ".xls"))
+        and not f.startswith("~$")  # Excel lock/temp files
+        and os.path.normcase(os.path.join(folder, f)) != weekly_abs
+    ]
+    best_path, best_score = None, 0.0
+    for c in candidates:
+        score = score_dt_candidate(c)
+        if score > best_score:
+            best_path, best_score = c, score
+    return best_path, len(candidates)
+
+
+ARABIC_CHARS = r"؀-ۿݐ-ݿࢠ-ࣿﭐ-﷿ﹰ-﻿"
+ARABIC_RUN_RE = re.compile(rf"[{ARABIC_CHARS}]+(?:[\s_\-]+[{ARABIC_CHARS}]+)*")
+
+
+def extract_arabic_name(file_path: str) -> str:
+    """Returns the Arabic text found in a file's name (joined with spaces), or '' if none."""
+    stem = os.path.splitext(os.path.basename(file_path))[0]
+    parts = [re.sub(r"[\s_\-]+", " ", m).strip() for m in ARABIC_RUN_RE.findall(stem)]
+    return " ".join(p for p in parts if p)
+
+
+def output_dir(job_folder: str, create: bool = False, ordinal_idx=None) -> str:
+    """
+    The sub-folder of the job folder where every generated file is saved: 'Edited', or with the report's
+    year ordinal 'Edited - السنة الثالثة' (ordinal_idx = index in PREVIOUS_REPORT 'ordinals').
+    """
+    name = config.OUTPUT["subfolder"]
+    if ordinal_idx is not None:
+        fmt = config.OUTPUT.get("ordinal_folder_format", "{subfolder} - السنة {ordinal}")
+        name = fmt.format(subfolder=name, ordinal=config.PREVIOUS_REPORT["ordinals"][ordinal_idx])
+    path = os.path.join(job_folder, name)
+    if create:
+        os.makedirs(path, exist_ok=True)
+    return path
+
+
+def output_dirs(job_folder: str) -> list:
+    """Existing output sub-folders of a job folder ('Edited', 'Edited - السنة ...'), newest first."""
+    base = normalize_arabic(config.OUTPUT["subfolder"])
+    try:
+        dirs = [os.path.join(job_folder, d) for d in os.listdir(job_folder)
+                if os.path.isdir(os.path.join(job_folder, d)) and normalize_arabic(d).startswith(base)]
+    except OSError:
+        return []
+    return sorted(dirs, key=os.path.getmtime, reverse=True)
+
+
+def _ensure_parent(path: str):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+
+
+def build_output_path(word_path: str, dt_path: str) -> str:
+    """
+    Output = '<template name>_<Arabic name from DT file>.docx', or '<template name>_<YYYY-MM-DD>.docx',
+    saved in the job folder's 'Edited' sub-folder (the DT file's folder).
+    """
+    base_dir = output_dir(os.path.dirname(os.path.abspath(dt_path)))
+    base_name = os.path.splitext(os.path.basename(word_path))[0]
+    suffix = extract_arabic_name(dt_path) or datetime.date.today().strftime("%Y-%m-%d")
+    return os.path.join(base_dir, with_edited_tag(f"{base_name}_{suffix}") + ".docx")
+
+
+OUTPUT_TAG = "_EDITED"
+
+
+def with_edited_tag(stem: str) -> str:
+    """Appends '_EDITED' to a file name (without extension), unless it already ends with it (e.g. '__EDITED')."""
+    if re.search(r"_*edited\s*$", stem, re.IGNORECASE):
+        return stem
+    return stem + OUTPUT_TAG
+
+
+# ==========================================
+# PREVIOUS YEAR REPORT: DETECTION, NAMING & MERGE
+# ==========================================
+def normalize_arabic(text: str) -> str:
+    """Normalizes Arabic spelling variants so e.g. الأولى / الاولي / الأولي and الثانية / الثانيه compare equal."""
+    text = re.sub("[ً-ٰٟـ]", "", text)        # diacritics (tashkeel) + tatweel
+    text = re.sub("[أإآٱ]", "ا", text)  # أ إ آ ٱ -> ا
+    text = text.replace("ى", "ي")                      # ى -> ي
+    text = text.replace("ة", "ه")                      # ة -> ه
+    text = text.replace("ؤ", "و")                      # ؤ -> و
+    text = text.replace("ئ", "ي")                      # ئ -> ي
+    text = re.sub(r"[\s_\-\.]+", " ", text)
+    return text.strip().lower()
+
+
+def name_matches_keyword(file_name: str, keyword: str, cutoff: float) -> bool:
+    """Arabic-normalized substring match, falling back to fuzzy matching over word windows."""
+    name = normalize_arabic(os.path.splitext(file_name)[0])
+    key = normalize_arabic(keyword)
+    if key in name:
+        return True
+    words, n = name.split(), len(key.split())
+    for size in (n, n + 1, max(1, n - 1)):  # allow one extra/missing word
+        for i in range(len(words) - size + 1):
+            if difflib.SequenceMatcher(None, " ".join(words[i:i + size]), key).ratio() >= cutoff:
+                return True
+    return False
+
+
+def _strip_al(word_norm: str) -> str:
+    """Removes the definite article 'ال' from a normalized word (الاولي -> اولي)."""
+    return word_norm[2:] if word_norm.startswith("ال") and len(word_norm) > 3 else word_norm
+
+
+def find_ordinal(stem: str):
+    """
+    Finds the year ordinal in a file name, with or without 'ال' and with any spelling variant:
+    الأولى / الاولي / أولي / سنة أولي, الثانية / الثانيه / ثانية ...
+    Returns (span, index, has_al) or None. Prefers the word right after 'سنة' / 'السنة'.
+    """
+    ordinal_cores = [_strip_al(normalize_arabic(o)) for o in config.PREVIOUS_REPORT["ordinals"]]
+    year_words = {"سنه", "السنه"}  # سنه / السنه (normalized)
+    hits, prev_word = [], ""
+    for m in re.finditer(rf"[{ARABIC_CHARS}]+", stem):
+        w = normalize_arabic(m.group())
+        core = _strip_al(w)
+        if core in ordinal_cores:
+            hits.append((prev_word in year_words, m.span(), ordinal_cores.index(core), core != w))
+        prev_word = w
+    if not hits:
+        return None
+    after_year = [h for h in hits if h[0]]
+    _, span, idx, has_al = (after_year or hits)[-1]
+    return span, idx, has_al
+
+
+def _target_ordinal(idx: int, target_idx=None):
+    """The ordinal index to write: the manually chosen one, or the next one (None if past the last)."""
+    if target_idx is not None:
+        return target_idx
+    return idx + 1 if idx + 1 < len(config.PREVIOUS_REPORT["ordinals"]) else None
+
+
+def next_report_path(prev_path: str, target_idx=None):
+    """
+    Same name as the previous report with the ordinal bumped (الأولى -> الثانية ...), or set to target_idx.
+    If no ordinal (or already the last one), appends today's date instead. Returns (path, note_or_None).
+    """
+    job_folder = os.path.dirname(os.path.abspath(prev_path))
+    if normalize_arabic(os.path.basename(job_folder)).startswith(normalize_arabic(config.OUTPUT["subfolder"])):
+        job_folder = os.path.dirname(job_folder)  # source is last year's output: new year folder goes NEXT to it
+    stem, ext = os.path.splitext(os.path.basename(prev_path))
+    ordinals = config.PREVIOUS_REPORT["ordinals"]
+    hit = find_ordinal(stem)
+    new_idx = _target_ordinal(hit[1], target_idx) if hit else None
+    if hit and new_idx is not None:
+        (s, e), idx, has_al = hit
+        new_word = ordinals[new_idx]
+        if not has_al:  # keep the original style: 'سنة أولي' -> 'سنة ثانية' (no 'ال')
+            new_word = new_word[2:]
+        new_stem = with_edited_tag(stem[:s] + new_word + stem[e:])
+        name_hit = find_ordinal(new_stem)  # the output folder is named after the NEW file name's ordinal
+        folder = output_dir(job_folder, ordinal_idx=name_hit[1] if name_hit else None)
+        return os.path.join(folder, new_stem + ext), None
+    if not hit:  # no year in the name: use the one written inside the file, and add the new year to the name
+        text_idx = text_ordinal(prev_path)
+        new_idx = _target_ordinal(text_idx, target_idx) if text_idx is not None else None
+        if new_idx is not None:
+            clean = re.sub(r"[\s_\-]*edited\s*$", "", stem, flags=re.IGNORECASE).rstrip()
+            new_stem = with_edited_tag(f"{clean} (السنة {ordinals[new_idx]})")
+            return (os.path.join(output_dir(job_folder, ordinal_idx=new_idx), new_stem + ext),
+                    f"No year in the file name - used the one inside it ({ordinals[text_idx]}) and added "
+                    f"'(السنة {ordinals[new_idx]})' to the new name")
+    today = datetime.date.today().strftime("%Y-%m-%d")
+    note = ("Last supported ordinal reached" if hit else "No year ordinal (الأولى, الثانية, ...) found in the name")
+    return (os.path.join(output_dir(job_folder), with_edited_tag(f"{stem}_{today}") + ext),
+            f"{note} - today's date was added instead.")
+
+
+def _ordinal_index(word: str):
+    cores = [_strip_al(normalize_arabic(o)) for o in config.PREVIOUS_REPORT["ordinals"]]
+    core = _strip_al(normalize_arabic(word))
+    return cores.index(core) if core in cores else None
+
+
+def check_report_ordinal(path: str) -> tuple:
+    """
+    Safety check on a generated report: the year ordinal in its FILE NAME must equal every year ordinal
+    INSIDE its text (السنة الثالثة ...) and the ordinal of the folder it is saved in.
+    Returns (problems, notes) - problems = real mismatches, notes = things that could not be checked.
+    """
+    ordinals = config.PREVIOUS_REPORT["ordinals"]
+    name = os.path.basename(path)
+    problems, notes = [], []
+    name_hit = find_ordinal(os.path.splitext(name)[0])
+    name_idx = name_hit[1] if name_hit else None
+    folder_hit = find_ordinal(os.path.basename(os.path.dirname(path)))
+    folder_idx = folder_hit[1] if folder_hit else None
+    if name_idx is None:
+        notes.append(f"{name}: no year ordinal in the file name - nothing to check")
+        if folder_idx is not None:
+            problems.append(f"{name}: saved in folder '{os.path.basename(os.path.dirname(path))}' "
+                            f"but its name has no year ordinal")
+        return problems, notes
+    if folder_idx is not None and folder_idx != name_idx:
+        problems.append(f"{name}: file name says {ordinals[name_idx]} but the folder says {ordinals[folder_idx]}")
+    try:
+        year_hits = [h for h in find_text_ordinals(Document(path)) if h["is_year"]]
+    except Exception as e:
+        notes.append(f"{name}: could not read the text to check the year ({e})")
+        return problems, notes
+    wrong = [h for h in year_hits if _ordinal_index(h["old"]) != name_idx]
+    for h in wrong:
+        problems.append(f"{name}: file name says {ordinals[name_idx]} but the text says «{h['context']}»")
+    if not year_hits:
+        notes.append(f"{name}: no 'السنة ...' found inside the text - only the file name was checked")
+    return problems, notes
+
+
+def secure_report_folder(path: str) -> tuple:
+    """
+    Runs check_report_ordinal on a saved report. If it fails while the report sits in a year-named folder
+    ('Edited - السنة ...'), the report is moved to the plain 'Edited' folder (and the year folder removed if
+    left empty), so a year-named folder never holds a report of another year.
+    Returns (final_path, problems, notes).
+    """
+    problems, notes = check_report_ordinal(path)
+    folder = os.path.dirname(path)
+    if problems and find_ordinal(os.path.basename(folder)):
+        dest = os.path.join(output_dir(os.path.dirname(folder), create=True), os.path.basename(path))
+        os.replace(path, dest)
+        try:
+            os.rmdir(folder)  # only succeeds if nothing else is in it
+        except OSError:
+            pass
+        problems.append(f"→ moved to '{os.path.basename(os.path.dirname(dest))}' instead: {dest}")
+        return dest, problems, notes
+    return path, problems, notes
+
+
+def describe_ordinal_check(problems: list, notes: list) -> str:
+    if problems:
+        return "⛔ YEAR CHECK FAILED:\n" + "\n".join(f"• {p}" for p in problems)
+    return "✓ Year check passed (file name = text = folder)" + "".join(f"\n  ({n})" for n in notes)
+
+
+# Normalized forms of 'year' (سنة / السنة / للسنة / لسنة / بالسنة / بسنة) - an ordinal right after one is a year ordinal
+YEAR_WORDS_NORM = {"سنه", "السنه", "للسنه",
+                   "لسنه", "بالسنه", "بسنه"}
+
+
+def _own_text_nodes(p_elm):
+    """w:t nodes belonging to this paragraph only (not to a text box paragraph nested inside it)."""
+    return [t for t in p_elm.iter(qn("w:t")) if next(t.iterancestors(qn("w:p")), None) is p_elm]
+
+
+def _replace_span(t_nodes, start: int, end: int, new_text: str):
+    """Replaces characters [start, end) of the paragraph text, even when the word is split over several runs."""
+    pos, placed = 0, False
+    for t in t_nodes:
+        txt = t.text or ""
+        s, e = pos, pos + len(txt)
+        pos = e
+        if e <= start or s >= end:
+            continue
+        a, b = max(start, s) - s, min(end, e) - s
+        t.text = txt[:a] + ("" if placed else new_text) + txt[b:]
+        t.set(qn("xml:space"), "preserve")
+        placed = True
+
+
+def _text_containers(doc, stop_after=None):
+    """Body elements (up to and including stop_after) + every header/footer of the document."""
+    for el in doc.element.body.iterchildren():
+        yield el
+        if el is stop_after:
+            break
+    seen = set()
+    for s in doc.sections:
+        for hf in (s.header, s.footer, s.first_page_header, s.first_page_footer, s.even_page_header, s.even_page_footer):
+            if not hf.is_linked_to_previous and id(hf._element) not in seen:
+                seen.add(id(hf._element))
+                yield hf._element
+
+
+def find_text_ordinals(doc, stop_after=None, target_idx=None) -> list:
+    """
+    Scans the report text (Arabic-normalized) for ordinal words.
+    Year ordinals become the next one, or ordinals[target_idx] when chosen manually.
+    Returns one dict per hit: old, new (None if not changeable), context, is_year, and the info to replace it.
+    """
+    ordinals = config.PREVIOUS_REPORT["ordinals"]
+    cores = [_strip_al(normalize_arabic(o)) for o in ordinals]
+    hits = []
+    for container in _text_containers(doc, stop_after):
+        for p in container.iter(qn("w:p")):
+            t_nodes = _own_text_nodes(p)
+            text = "".join(t.text or "" for t in t_nodes)
+            words = list(re.finditer(rf"[{ARABIC_CHARS}]+", text))
+            for i, m in enumerate(words):
+                norm = normalize_arabic(m.group())
+                core = _strip_al(norm)
+                if core not in cores:
+                    continue
+                idx, has_al = cores.index(core), core != norm
+                is_year = i > 0 and normalize_arabic(words[i - 1].group()) in YEAR_WORDS_NORM
+                new = None
+                new_idx = _target_ordinal(idx, target_idx) if is_year else None
+                if new_idx is not None and new_idx != idx:
+                    new = ordinals[new_idx] if has_al else ordinals[new_idx][2:]
+                hits.append({
+                    "p": p, "t_nodes": t_nodes, "start": m.start(), "end": m.end(),
+                    "old": m.group(), "new": new, "is_year": is_year,
+                    "context": " ".join(w.group() for w in words[max(0, i - 3): i + 1]),
+                })
+    return hits
+
+
+def apply_text_ordinals(hits: list) -> list:
+    """Replaces every changeable year ordinal found by find_text_ordinals. Returns 'old -> new' descriptions."""
+    changes = []
+    # Replace from the end of each paragraph backwards so earlier offsets stay valid
+    for h in sorted(hits, key=lambda h: (id(h["p"]), -h["start"])):
+        if h["new"]:
+            _replace_span(h["t_nodes"], h["start"], h["end"], h["new"])
+            changes.append(f"«{h['context']}» : {h['old']} → {h['new']}")
+    return changes
+
+
+def describe_text_ordinals(hits: list) -> list:
+    """Human-readable lines for the in-app notice."""
+    lines = []
+    for h in hits:
+        if h["new"]:
+            lines.append(f"«{h['context']}» : {h['old']} → {h['new']}")
+        elif h["is_year"]:
+            lines.append(f"«{h['context']}» : already the chosen year / last supported ordinal - left unchanged")
+        else:
+            lines.append(f"«{h['context']}» : not after 'سنة' - left unchanged, please check")
+    return lines
+
+
+def _phrase_regex(phrase: str):
+    words = re.findall(r"\w+", phrase)
+    return re.compile(r"[\W_]+".join(map(re.escape, words)) + r"\.?", re.IGNORECASE)
+
+
+def _para_text(p_elm) -> str:
+    return "".join(t.text or "" for t in p_elm.iter(qn("w:t")))
+
+
+def find_anchor_paragraph(doc):
+    """Returns (body-level paragraph element, end offset of the phrase in its text) or None."""
+    rx = _phrase_regex(config.PREVIOUS_REPORT["anchor_phrase"])
+    for el in doc.element.body.iterchildren(qn("w:p")):
+        m = rx.search(_para_text(el))
+        if m:
+            return el, m.end()
+    return None
+
+
+def text_ordinal(path: str):
+    """The year ordinal written inside a report ('لتشغيل السنة الاولي' -> 0): the most common one, or None."""
+    try:
+        idxs = [_ordinal_index(h["old"]) for h in find_text_ordinals(Document(path)) if h["is_year"]]
+    except Exception:
+        return None
+    idxs = [i for i in idxs if i is not None]
+    return max(set(idxs), key=idxs.count) if idxs else None
+
+
+def report_ordinal(path: str):
+    """(index, 'name' / 'text') - the year ordinal from the file name, else from inside the file; (None, None)."""
+    hit = find_ordinal(os.path.splitext(os.path.basename(path))[0])
+    if hit:
+        return hit[1], "name"
+    idx = text_ordinal(path)
+    return (idx, "text") if idx is not None else (None, None)
+
+
+def _name_ordinal(path: str) -> int:
+    idx, _ = report_ordinal(path)
+    return -1 if idx is None else idx
+
+
+def pick_source_by_ordinal(paths: list, want_idx=None):
+    """
+    Chooses last year's file among candidates. With a wanted output year (want_idx) it prefers the file
+    whose ordinal is want_idx - 1, then the closest one below it; otherwise the highest ordinal.
+    """
+    if want_idx is not None:
+        below = [p for p in paths if _name_ordinal(p) < want_idx]
+        if below:
+            return max(below, key=_name_ordinal)
+    return max(paths, key=_name_ordinal)
+
+
+def find_previous_report(folder: str, exclude_paths=(), want_idx=None):
+    """
+    Searches the folder for last year's report: name ~ 'مؤشرات الجودة' AND contains the anchor phrase.
+    Returns (best_path, all_valid_paths, n_name_matches). best: see pick_source_by_ordinal.
+    """
+    cfg = config.PREVIOUS_REPORT
+    excluded = {os.path.normcase(os.path.abspath(p)) for p in exclude_paths if p}
+    name_hits = [
+        os.path.join(folder, f) for f in os.listdir(folder)
+        if f.lower().endswith(".docx") and not f.startswith("~$")
+        and os.path.normcase(os.path.join(folder, f)) not in excluded
+        and not re.search(r"[\s_\-]*edited\s*$", os.path.splitext(f)[0], re.IGNORECASE)  # our own outputs
+        and name_matches_keyword(f, cfg["name_keyword"], cfg.get("name_fuzzy_cutoff", 0.8))
+    ]
+    valid = []
+    for path in name_hits:
+        try:
+            if find_anchor_paragraph(Document(path)):
+                valid.append(path)
+        except Exception:
+            continue
+    if not valid:
+        return None, [], len(name_hits)
+    return pick_source_by_ordinal(valid, want_idx), valid, len(name_hits)
+
+
+R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+
+def _trim_paragraph_after(p_elm, end_offset: int):
+    """Removes any text in the anchor paragraph that comes after the phrase."""
+    pos = 0
+    for t in p_elm.iter(qn("w:t")):
+        txt = t.text or ""
+        if pos >= end_offset:
+            t.text = ""
+        elif pos + len(txt) > end_offset:
+            t.text = txt[:end_offset - pos]
+        pos += len(txt)
+
+
+def _drop_unused_rels(doc):
+    """After deleting content, removes image/hyperlink relationships nothing points to (keeps the file small)."""
+    used = {v for el in doc.element.iter() for k, v in el.attrib.items() if k.startswith(R_NS)}
+    for rId, rel in list(doc.part.rels.items()):
+        if rId not in used and rel.reltype in (RT.IMAGE, RT.HYPERLINK):
+            doc.part.rels.pop(rId)
+
+
+def _import_element(el, src_part, dst_part, warnings_list):
+    """Re-maps relationship ids (images, links) of an element copied from the template into the report."""
+    for node in list(el.iter()):
+        for k, v in list(node.attrib.items()):
+            if not k.startswith(R_NS):
+                continue
+            rel = src_part.rels.get(v)
+            if rel is None:
+                continue
+            if rel.is_external:
+                node.set(k, dst_part.relate_to(rel.target_ref, rel.reltype, is_external=True))
+            elif rel.reltype == RT.IMAGE:
+                new_rid, _ = dst_part.get_or_add_image(io.BytesIO(rel.target_part.blob))
+                node.set(k, new_rid)
+            else:
+                # Unsupported embedded object (chart, OLE...) - drop its run to keep the file valid
+                run = next((a for a in node.iterancestors(qn("w:r"))), None)
+                target = run if run is not None else node
+                if target.getparent() is not None:
+                    target.getparent().remove(target)
+                warnings_list.append(f"[Template] Skipped an embedded object of type '{rel.reltype.rsplit('/', 1)[-1]}'")
+                break
+
+
+def _copy_missing_styles(src_doc, dst_doc, elements):
+    used = set()
+    for el in elements:
+        for node in el.iter(qn("w:pStyle"), qn("w:rStyle"), qn("w:tblStyle")):
+            used.add(node.get(qn("w:val")))
+    dst_styles = dst_doc.styles.element
+    existing = {s.get(qn("w:styleId")) for s in dst_styles.iterchildren(qn("w:style"))}
+    for s in src_doc.styles.element.iterchildren(qn("w:style")):
+        sid = s.get(qn("w:styleId"))
+        if sid in used and sid not in existing:
+            dst_styles.append(copy.deepcopy(s))
+
+
+def _renumber_drawing_ids(doc):
+    """Gives every drawing a unique id (duplicates can make Word complain the file is corrupt)."""
+    for i, docpr in enumerate(doc.element.body.iter(qn("wp:docPr")), start=1):
+        docpr.set("id", str(i))
+
+
+def merge_into_previous_report(prev_path: str, output_path: str, filled_template, warnings_list: list,
+                               target_idx=None) -> list:
+    """
+    Copies last year's report, deletes everything after the anchor phrase (text, tables, images),
+    bumps year ordinals in the remaining text (السنة الثانية -> السنة الثالثة),
+    then inserts the whole filled template right after the phrase and saves to output_path.
+    Returns the list of year-word changes made inside the text.
+    """
+    doc = Document(prev_path)
+    anchor = find_anchor_paragraph(doc)
+    if not anchor:
+        raise ReportAutomationError(f"Anchor phrase no longer found in:\n{prev_path}")
+    p_elm, end_offset = anchor
+
+    # 1. Delete everything after the phrase (keep the final section properties = page setup)
+    _trim_paragraph_after(p_elm, end_offset)
+    body = doc.element.body
+    for el in list(p_elm.itersiblings()):
+        if el.tag != qn("w:sectPr"):
+            body.remove(el)
+    _drop_unused_rels(doc)
+
+    # 2. Increment year ordinals in what is left of last year's text (body + headers/footers)
+    text_changes = apply_text_ordinals(find_text_ordinals(doc, target_idx=target_idx))
+
+    # 3. Insert the filled template's content right after the phrase
+    src_children = [el for el in filled_template.element.body.iterchildren() if el.tag != qn("w:sectPr")]
+    _copy_missing_styles(filled_template, doc, src_children)
+    insert_after = p_elm
+    for src_el in src_children:
+        new_el = copy.deepcopy(src_el)
+        for sp in new_el.iter(qn("w:sectPr")):  # section breaks would reference template headers/footers
+            sp.getparent().remove(sp)
+        _import_element(new_el, filled_template.part, doc.part, warnings_list)
+        insert_after.addnext(new_el)
+        insert_after = new_el
+
+    _renumber_drawing_ids(doc)
+    _ensure_parent(output_path)
+    doc.save(output_path)
+    return text_changes
+
+
+def fill_template(word_path: str, text_map: dict, image_map: dict):
+    """Opens the Word template and replaces all {{tags}} with values/charts. Returns the Document (unsaved)."""
     doc = Document(word_path)
     img_width = config.CHART_STYLE["word_image_width_inches"]
 
@@ -587,7 +1576,966 @@ def populate_word_template(word_path: str, output_path: str, text_map: dict, ima
                         process_tables(cell.tables)
 
     process_tables(doc.tables)
+    return doc
+
+
+def populate_word_template(word_path: str, output_path: str, text_map: dict, image_map: dict):
+    _ensure_parent(output_path)
+    fill_template(word_path, text_map, image_map).save(output_path)
+
+
+# ==========================================
+# FINAL COMMITTEE REPORT (تقرير نهائى): DETECTION & YEAR UPDATE
+# ==========================================
+AR_DIGITS = "٠١٢٣٤٥٦٧٨٩"
+_TO_WESTERN = str.maketrans(AR_DIGITS, "0123456789")
+_TO_ARABIC = str.maketrans("0123456789", AR_DIGITS)
+_D = "[0-9٠-٩]"
+_DATE_RX = rf"({_D}{{1,2}})\s*/\s*({_D}{{1,2}})\s*/\s*({_D}{{4}})"
+_FLEX = {"ا": "[اأإآ]", "أ": "[اأإآ]", "إ": "[اأإآ]", "آ": "[اأإآ]",
+         "ي": "[يى]", "ى": "[يى]", "ة": "[ةه]", "ه": "[ةه]"}
+
+
+def _flex_regex(phrase: str) -> str:
+    """Regex for an Arabic phrase that tolerates أ/ا, ى/ي, ة/ه variants, tatweel and extra spaces."""
+    words = [("ـ*".join(_FLEX.get(c, re.escape(c)) for c in w)) for w in phrase.split()]
+    return r"\s+".join(words)
+
+
+def _doc_paragraphs(doc):
+    """Every paragraph element (body, tables, text boxes, headers/footers) with its own text nodes and text."""
+    for container in _text_containers(doc):
+        for p in container.iter(qn("w:p")):
+            t_nodes = _own_text_nodes(p)
+            yield p, t_nodes, "".join(t.text or "" for t in t_nodes)
+
+
+def _is_final_report_name(file_name: str) -> bool:
+    name = normalize_arabic(os.path.splitext(file_name)[0])
+    return any(normalize_arabic(k) in name for k in config.FINAL_REPORT["name_keywords"])
+
+
+def _has_content_phrase(doc) -> bool:
+    key = normalize_arabic(config.FINAL_REPORT["content_phrase"])
+    return any(key in normalize_arabic(text) for _, _, text in _doc_paragraphs(doc))
+
+
+def find_final_report(folder: str, want_idx=None):
+    """
+    Last year's final report: name has نهائى/نهائي (± ال), the text has 'لجنة استلام الشركات', and a year
+    ordinal is found - in the file name, or else inside the text ('لتشغيل السنة الاولي'). EDITED outputs are ignored.
+    Returns (best_path or None, valid_paths, reason_if_none).
+    """
+    names = [f for f in os.listdir(folder)
+             if f.lower().endswith(".docx") and not f.startswith("~$") and _is_final_report_name(f)
+             and not re.search(r"[\s_\-]*edited\s*$", os.path.splitext(f)[0], re.IGNORECASE)]
+    if not names:
+        return None, [], "no .docx with 'نهائي' / 'نهائى' in its name"
+    with_phrase = []
+    for f in names:
+        try:
+            if _has_content_phrase(Document(os.path.join(folder, f))):
+                with_phrase.append(os.path.join(folder, f))
+        except Exception:
+            continue
+    if not with_phrase:
+        listed = ", ".join(names)
+        return None, [], f"found {listed}, but it does not contain '{config.FINAL_REPORT['content_phrase']}'"
+    valid = [p for p in with_phrase if report_ordinal(p)[0] is not None]
+    if not valid:
+        listed = ", ".join(os.path.basename(p) for p in with_phrase)
+        return None, [], f"found {listed}, but no year (السنة الأولى ...) in its name or text"
+    return pick_source_by_ordinal(valid, want_idx), valid, None
+
+
+def _shift_year(year_text: str, shift: int) -> str:
+    """'2024' -> '2025', '٢٠٢٤' -> '٢٠٢٥' (keeps the digit style of the original)."""
+    new = str(int(year_text.translate(_TO_WESTERN)) + shift)
+    return new.translate(_TO_ARABIC) if any(c in AR_DIGITS for c in year_text) else new
+
+
+def _replace_chars(t_nodes, start: int, old: str, new: str):
+    """Changes only the characters that differ, so each digit keeps its own run (font, RTL, numerals)."""
+    if len(old) == len(new):
+        for i, (o, n) in enumerate(zip(old, new)):
+            if o != n:
+                _replace_span(t_nodes, start + i, start + i + 1, n)
+    else:
+        _replace_span(t_nodes, start, start + len(old), new)
+
+
+def shift_period_years(doc, shift: int) -> list:
+    """'في الفترة من 13/7/2024 حتى 12/7/2025' -> '... 13/7/2025 حتى 12/7/2026'. Returns descriptions."""
+    cfg = config.FINAL_REPORT
+    joiners = "|".join(_flex_regex(j) for j in cfg["period_joiners"])
+    rx = re.compile(rf"{_flex_regex(cfg['period_start'])}\s*{_DATE_RX}\s*(?:{joiners})\s*{_DATE_RX}")
+    changes = []
+    for p, t_nodes, text in _doc_paragraphs(doc):
+        for m in reversed(list(rx.finditer(text))):
+            for g in (6, 3):  # end year first so offsets stay valid even if a length changes
+                _replace_chars(t_nodes, m.start(g), m.group(g), _shift_year(m.group(g), shift))
+            new_text = "".join(t.text or "" for t in t_nodes)
+            changes.append(f"«{m.group(0)}» → «{new_text[m.start():m.end()]}»")
+    return list(reversed(changes))
+
+
+_RPR_AFTER_HIGHLIGHT = {qn(f"w:{t}") for t in ("u", "effect", "bdr", "shd", "fitText", "vertAlign", "rtl",
+                                                "cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath")}
+
+
+def _set_highlight(run, color: str):
+    rpr = run.find(qn("w:rPr"))
+    if rpr is None:
+        rpr = run.makeelement(qn("w:rPr"), {})
+        run.insert(0, rpr)
+    for old in rpr.findall(qn("w:highlight")):
+        rpr.remove(old)
+    hl = rpr.makeelement(qn("w:highlight"), {qn("w:val"): color})
+    nxt = next((c for c in rpr if c.tag in _RPR_AFTER_HIGHLIGHT), None)  # keep the schema order
+    if nxt is not None:
+        nxt.addprevious(hl)
+    else:
+        rpr.append(hl)
+
+
+def _highlight_span(p_elm, start: int, end: int, color: str):
+    """Highlights characters [start, end) of the paragraph, splitting runs so only that text is colored."""
+    pos = 0
+    runs = [r for r in p_elm.iter(qn("w:r")) if next(r.iterancestors(qn("w:p")), None) is p_elm]
+    for r in runs:
+        ts = r.findall(qn("w:t"))
+        txt = "".join(t.text or "" for t in ts)
+        s, e = pos, pos + len(txt)
+        pos = e
+        if not txt or e <= start or s >= end:
+            continue
+        a, b = max(start, s) - s, min(end, e) - s
+        simple = len(ts) == 1 and all(c.tag in (qn("w:rPr"), qn("w:t")) for c in r)
+        if (a, b) == (0, len(txt)) or not simple:
+            _set_highlight(r, color)
+            continue
+        for piece, colored in ((txt[:a], False), (txt[a:b], True), (txt[b:], False)):
+            if piece:
+                nr = copy.deepcopy(r)
+                t = nr.find(qn("w:t"))
+                t.text = piece
+                t.set(qn("xml:space"), "preserve")
+                if colored:
+                    _set_highlight(nr, color)
+                r.addprevious(nr)
+        r.getparent().remove(r)
+
+
+def highlight_phrase_dates(doc) -> tuple:
+    """Highlights the date after each configured phrase. Returns (found descriptions, phrases not found)."""
+    cfg = config.FINAL_REPORT
+    found, missing = [], []
+    for phrase in cfg["highlight_phrases"]:
+        rx = re.compile(rf"{_flex_regex(phrase)}\s*{_DATE_RX}")
+        hits = 0
+        for p, _, text in list(_doc_paragraphs(doc)):
+            for m in reversed(list(rx.finditer(text))):
+                _highlight_span(p, m.start(1), m.end(3), cfg["highlight_color"])
+                found.append(f"«{m.group(0)}»")
+                hits += 1
+        if not hits:
+            missing.append(phrase)
+    return found, missing
+
+
+def set_report_date(doc, day=None) -> list:
+    """'قامت اللجنة بإعداد هذا التقرير بتاريخ 3/11/2026' -> today's date (keeps Arabic/Western digits)."""
+    day = day or datetime.date.today()
+    rx = re.compile(rf"{_flex_regex(config.FINAL_REPORT['report_date_phrase'])}\s*{_DATE_RX}")
+    changes = []
+    for p, t_nodes, text in list(_doc_paragraphs(doc)):
+        for m in reversed(list(rx.finditer(text))):
+            old = text[m.start(1):m.end(3)]
+            new = f"{day.day}/{day.month}/{day.year}"
+            if any(c in AR_DIGITS for c in old):
+                new = new.translate(_TO_ARABIC)
+            _replace_chars(t_nodes, m.start(1), old, new)
+            changes.append(f"«{old}» → «{new}»")
+    return changes
+
+
+def _period_regex():
+    cfg = config.FINAL_REPORT
+    joiners = "|".join(_flex_regex(j) for j in cfg["period_joiners"])
+    return re.compile(rf"{_flex_regex(cfg['period_start'])}\s*{_DATE_RX}\s*(?:{joiners})\s*{_DATE_RX}")
+
+
+def report_periods(path: str) -> list:
+    """Every 'في الفترة من D/M/Y حتى D/M/Y' in a report: [(text, start date or None, end date or None)], unique."""
+    out = {}
+    for _, _, text in _doc_paragraphs(Document(path)):
+        for m in _period_regex().finditer(text):
+            dates = []
+            for g in (1, 4):
+                d, mth, y = (int(m.group(g + i).translate(_TO_WESTERN)) for i in range(3))
+                try:
+                    dates.append(datetime.date(y, mth, d))
+                except ValueError:
+                    dates.append(None)
+            key = f"{m.group(1)}/{m.group(2)}/{m.group(3)} → {m.group(4)}/{m.group(5)}/{m.group(6)}"
+            out.setdefault(key, (key, *dates))
+    return list(out.values())
+
+
+def check_period_vs_weekly(final_path: str, wk_start, wk_end) -> list:
+    """
+    Compares the final report's period(s) with the Weekly OSS file's first / last date.
+    Returns warnings when either end is period_max_gap_days or more apart (empty list = OK).
+    """
+    if not final_path or not os.path.isfile(final_path):
+        return []
+    max_gap = config.FINAL_REPORT.get("period_max_gap_days", 7)
+    if wk_start is None or wk_end is None:
+        return ["Could not read the Weekly OSS dates - the period was not checked"]
+    ws, we = pd.Timestamp(wk_start).date(), pd.Timestamp(wk_end).date()
+    weekly_txt = f"{ws.day}/{ws.month}/{ws.year} → {we.day}/{we.month}/{we.year}"
+    warnings = []
+    for text, start, end in report_periods(final_path):
+        if start is None or end is None:
+            warnings.append(f"Period «{text}» has an impossible date - please check it")
+            continue
+        gaps = []
+        if abs((start - ws).days) >= max_gap:
+            gaps.append(f"start {abs((start - ws).days)} days apart")
+        if abs((end - we).days) >= max_gap:
+            gaps.append(f"end {abs((end - we).days)} days apart")
+        if gaps:
+            warnings.append(f"PERIOD MISMATCH: final report «{text}» vs Weekly OSS data {weekly_txt} "
+                            f"({', '.join(gaps)})")
+    return warnings
+
+
+def generate_final_report(src_path: str, output_path: str, target_idx=None) -> dict:
+    """
+    Copies last year's final report and: shifts the period years (+1), sets the report date to today,
+    highlights the two request dates, and increments the year ordinals in the text (or sets them to target_idx).
+    Saves to output_path.
+    """
+    cfg = config.FINAL_REPORT
+    doc = Document(src_path)
+    periods = shift_period_years(doc, cfg["year_shift"])
+    report_date = set_report_date(doc)
+    highlighted, not_found = highlight_phrase_dates(doc)
+    ordinals = apply_text_ordinals(find_text_ordinals(doc, target_idx=target_idx))
+    _ensure_parent(output_path)
     doc.save(output_path)
+    warnings = []
+    if not periods:
+        warnings.append(f"No '{cfg['period_start']} D/M/Y حتى D/M/Y' period found - no years were changed")
+    if not report_date:
+        warnings.append(f"Phrase not found, today's date was NOT added: «{cfg['report_date_phrase']} D/M/Y»")
+    warnings += [f"Phrase not found, nothing highlighted: «{p}»" for p in not_found]
+    if not ordinals:
+        warnings.append("No year ordinal (السنة الثانية ...) was changed inside the text")
+    return {"periods": periods, "report_date": report_date, "highlighted": highlighted, "ordinals": ordinals,
+            "warnings": warnings}
+
+
+def describe_final_result(res: dict) -> str:
+    lines = [f"• Years: {c}" for c in res["periods"]]
+    lines += [f"• Report date (today): {c}" for c in res.get("report_date", [])]
+    lines += [f"• Highlighted: {c}" for c in res["highlighted"]]
+    lines += [f"• Ordinal: {c}" for c in res["ordinals"]]
+    lines += [f"⚠ {w}" for w in res["warnings"]]
+    return "\n".join(lines)
+
+
+# ==========================================
+# OUTLOOK REPLY-ALL: MATCH THE REQUEST EMAIL & COLLECT DELIVERABLES
+# ==========================================
+_MAIL_PREFIX_RE = re.compile(r"^\s*(?:\[[^\]]*\]\s*|(?:re|fw|fwd|aw|wg|رد|اعاده توجيه|إعادة توجيه)\s*:\s*)", re.IGNORECASE)
+
+
+def strip_mail_prefixes(subject: str) -> str:
+    """'RE: FW: [External] name' -> 'name'."""
+    while True:
+        stripped = _MAIL_PREFIX_RE.sub("", subject, count=1)
+        if stripped == subject:
+            return subject.strip()
+        subject = stripped
+
+
+def _match_core(text: str):
+    """
+    Normalized text for subject <-> folder matching, plus its year ordinal index (or None).
+    Removes RE:/FW:/[External] prefixes, 4-digit years, punctuation, ordinal words and 'سنة' words.
+    """
+    hit = find_ordinal(text)
+    t = strip_mail_prefixes(normalize_arabic(text))
+    t = re.sub(r"\b(?:19|20)\d{2}\b", " ", t)
+    t = re.sub(r"[^\w\s]", " ", t)
+    ordinal_cores = {_strip_al(normalize_arabic(o)) for o in config.PREVIOUS_REPORT["ordinals"]}
+    words = [w for w in t.split() if w not in YEAR_WORDS_NORM and _strip_al(w) not in ordinal_cores]
+    return " ".join(words), (hit[1] if hit else None)
+
+
+def subject_similarity(folder_core: str, subject_core: str) -> float:
+    if not folder_core or not subject_core:
+        return 0.0
+    if folder_core == subject_core:
+        return 1.0
+    score = difflib.SequenceMatcher(None, folder_core, subject_core).ratio()
+    subject_words = set(subject_core.split())
+    if all(w in subject_words for w in folder_core.split()):  # subject = folder name + extra words
+        score = max(score, 0.9)
+    return score
+
+
+def find_request_email(folder_name: str, mails: list):
+    """
+    Picks the latest email whose subject matches the job-folder name.
+    The year ordinal must agree: '(السنة الثالثة)' never matches '(السنة الثانية)'. If the folder has an
+    ordinal but no email carries the same one, emails with no ordinal in the subject are used (with a note).
+    Returns (mail or None, score, note or None, closest [(score, mail)]).
+    """
+    cfg = config.OUTLOOK
+    folder_core, folder_ord = _match_core(folder_name)
+    sender_filter = cfg.get("sender_filter", "").strip().lower()
+    scored = []
+    for m in mails:  # newest first
+        if sender_filter and sender_filter not in f"{m['sender']} {m['sender_email']}".lower():
+            continue
+        core, ordinal = _match_core(m["subject"])
+        scored.append((subject_similarity(folder_core, core), ordinal, m))
+
+    closest = [(s, m) for s, _, m in sorted(scored, key=lambda x: -x[0])[:3]]
+    passing = [x for x in scored if x[0] >= cfg["subject_fuzzy_cutoff"]]
+    note = None
+    if folder_ord is None:
+        pool = passing
+    else:
+        pool = [x for x in passing if x[1] == folder_ord]
+        if not pool:
+            pool = [x for x in passing if x[1] is None]
+            if pool:
+                note = "No email has the same year ordinal in its subject - used one with no ordinal in the subject."
+    if not pool:
+        return None, 0.0, None, closest
+    score, _, mail = pool[0]  # newest matching email
+    return mail, score, note, closest
+
+
+def _newest(paths: list):
+    return max(paths, key=os.path.getmtime) if paths else None
+
+
+DELIVERABLE_LABELS = ("KPI report (.docx)", "Final report نهائى (.docx)", "EDITED .kmz", "Screenshot (.png)")
+
+
+def deliverable_candidates(directory: str, png_name: str) -> dict:
+    """{label: [paths]} of the 4 deliverables found in one folder."""
+    if not os.path.isdir(directory):
+        return {}
+    stem = lambda p: os.path.splitext(os.path.basename(p))[0]
+    edited = lambda p: re.search(r"[\s_\-]*edited\s*$", stem(p), re.IGNORECASE) is not None
+    final_keys = {normalize_arabic(k) for k in [config.OUTLOOK["final_report_keyword"]] +
+                  config.FINAL_REPORT.get("name_keywords", [])}
+    paths = [os.path.join(directory, f) for f in os.listdir(directory)
+             if not f.startswith("~$") and os.path.isfile(os.path.join(directory, f))]
+    docx = [p for p in paths if p.lower().endswith(".docx") and edited(p)]
+    finals = [p for p in docx if any(k in normalize_arabic(stem(p)) for k in final_keys)]
+    reports = [p for p in docx if p not in finals and name_matches_keyword(
+        os.path.basename(p), config.PREVIOUS_REPORT["name_keyword"], config.PREVIOUS_REPORT["name_fuzzy_cutoff"])]
+    exact_png = [p for p in paths if os.path.basename(p) == png_name]
+    return {"KPI report (.docx)": reports, "Final report نهائى (.docx)": finals,
+            "EDITED .kmz": [p for p in paths if p.lower().endswith(".kmz") and edited(p)],
+            "Screenshot (.png)": exact_png or [p for p in paths if p.lower().endswith(".png")]}
+
+
+def find_year_deliverables(folder: str) -> list:
+    """
+    Multi-year jobs (2+ 'Edited - السنة X' folders): [(idx, year_dir, {label: path or None}, notes)], oldest first.
+    Empty list for a normal single-year job.
+    """
+    years = year_folders(folder)
+    if len(years) < 2:
+        return []
+    png_name = f"{os.path.basename(folder)}.png"
+    out = []
+    for idx, d in years:
+        cands, notes = deliverable_candidates(d, png_name), []
+        found = {}
+        for label in DELIVERABLE_LABELS:
+            names = cands.get(label) or []
+            found[label] = _newest(names)
+            if len(names) > 1:
+                notes.append(f"{len(names)} candidates for {label} - used the newest: {os.path.basename(found[label])}")
+        out.append((idx, d, found, notes))
+    return out
+
+
+def find_reply_attachments(folder: str):
+    """
+    The 4 deliverables in the job folder -> ({label: path or None}, notes).
+    Report docx ('مؤشرات الجودة' + _EDITED), final docx ('نهائى' + _EDITED), '- EDITED.kmz', '<folder>.png'.
+    """
+    # Output folder: 'Edited - السنة X' matching the job folder's year if it has one, else the newest output folder
+    outs = output_dirs(folder)
+    job_hit = find_ordinal(os.path.basename(folder))
+    same_year = [d for d in outs if job_hit and (find_ordinal(os.path.basename(d)) or (None, None))[1] == job_hit[1]]
+    out = (same_year or outs or [output_dir(folder)])[0]
+    png_name = f"{os.path.basename(folder)}.png"
+
+    # The 'Edited' sub-folder first; the job folder itself only for files missing there (older jobs)
+    in_out, in_job = deliverable_candidates(out, png_name), deliverable_candidates(folder, png_name)
+    found, notes = {}, []
+    for label in DELIVERABLE_LABELS:
+        names = in_out.get(label) or in_job.get(label) or []
+        found[label] = _newest(names)
+        if len(names) > 1:
+            notes.append(f"{len(names)} candidates for {label} - attached the newest: {os.path.basename(found[label])}")
+        if found[label] and not in_out.get(label) and os.path.isdir(out):
+            notes.append(f"{label} not in '{os.path.basename(out)}' - attached the one from the job folder")
+    if len(outs) > 1:
+        notes.append(f"{len(outs)} output folders in the job folder - used '{os.path.basename(out)}'")
+    png = found["Screenshot (.png)"]
+    if png and os.path.basename(png) != png_name:
+        notes.append(f"'{png_name}' not found - attached {os.path.basename(png)} instead")
+    return found, notes
+
+
+# ==========================================
+# DOWNLOAD A NEW JOB FROM OUTLOOK (attachments -> <jobs_root>\<month>\<subject>)
+# ==========================================
+_YEAR_RE = r"\b((?:19|20)\d{2})\b"
+
+
+def _date_column(xls, sheet: str, aliases: list):
+    """Raw values of the first column matching one of the aliases (header in row 1 or 2), or None."""
+    for header in (0, 1):
+        try:
+            df = pd.read_excel(xls, sheet_name=sheet, header=header)
+        except Exception:
+            return None
+        cols = [str(c) for c in df.columns]
+        hit = _match_exact(aliases, cols) or _match_fuzzy(aliases, cols, 0.8)
+        if hit:
+            values = df.iloc[:, hit[0]].dropna()
+            return values if not values.empty else None
+    return None
+
+
+def _date_summary(values, pick: str):
+    """
+    (year_str, date) from a date column. Text dates are read month-first, like Excel's own text dates
+    ('9/17/2026', '8/25/2024 12:00:00 AM'). pick: 'mode' = most common day (drive test), 'max' = latest (weekly).
+    """
+    if values is None:
+        return None, None, None
+    try:
+        dates = pd.to_datetime(values, errors="coerce", format="mixed").dropna()
+    except (ValueError, TypeError):
+        dates = pd.Series(dtype="datetime64[ns]")
+    if not dates.empty:
+        days = dates.dt.normalize()
+        day = days.max() if pick == "max" else days.mode().iloc[0]
+        return str(day.year), day, days.min()
+    years = values.astype(str).str.extract(_YEAR_RE, expand=False).dropna()  # unparseable: years only
+    if years.empty:
+        return None, None, None
+    return (max(years) if pick == "max" else years.value_counts().index[0]), None, None
+
+
+def excel_details(path: str) -> dict:
+    """
+    Classifies an Excel file and reads its dates from inside it: {kind, year, date, start}.
+    kind 'dt' / 'weekly' / None. DT: date = drive-test day (most common date). Weekly: date = latest week,
+    start = first week (DATE_ID). Other: most common date of any 'date' column. Values may be None.
+    """
+    out = {"kind": None, "year": None, "date": None, "start": None}
+    try:
+        xls = pd.ExcelFile(path)
+    except Exception:
+        return out
+    if score_dt_candidate(path) > 0:
+        sheet = _find_sheet_strict(xls.sheet_names, sheet_names_for("DT_CONFIG", "rx_2g")) or xls.sheet_names[0]
+        kind, values, pick = "dt", _date_column(xls, sheet, config.GOOGLE_EARTH["columns"]["gps_date"]), "mode"
+    else:
+        weekly_sheet = _find_sheet_strict(xls.sheet_names, sheet_names_for("WEEKLY_CONFIG", "sheet_name"))
+        if weekly_sheet:
+            kind, values, pick = "weekly", _date_column(xls, weekly_sheet, config.WEEKLY_CONFIG["date_col"]), "max"
+        else:
+            kind, values, pick = None, None, "mode"
+            for sheet in xls.sheet_names:
+                values = _date_column(xls, sheet, ["Date", "DATE_ID", "Timestamp"])
+                if values is not None:
+                    break
+    out["kind"] = kind
+    out["year"], out["date"], out["start"] = _date_summary(values, pick)
+    return out
+
+
+def excel_info(path: str):
+    """(kind, year, date) - see excel_details."""
+    d = excel_details(path)
+    return d["kind"], d["year"], d["date"]
+
+
+def excel_date_tag(d: dict):
+    """
+    Tag added to an Excel name that has no year ordinal: DT -> '6-5-2026' (drive-test day),
+    Weekly -> '2024-2025' (years of its first and last week). None if the dates are unknown.
+    """
+    if d.get("kind") == "weekly" and d.get("date") is not None:
+        start = d.get("start") if d.get("start") is not None else d["date"]
+        return f"{start.year}-{d['date'].year}" if start.year != d["date"].year else str(start.year)
+    if d.get("date") is not None:
+        return f"{d['date'].day}-{d['date'].month}-{d['date'].year}"
+    return None
+
+
+def subject_key(subject: str) -> str:
+    """Grouping key: subject without RE:/FW:, Arabic-normalized, punctuation-free (keeps the year ordinal)."""
+    core = strip_mail_prefixes(normalize_arabic(subject))
+    return re.sub(r"[^\w]+", " ", core).strip()
+
+
+def safe_folder_name(subject: str) -> str:
+    """Email subject -> valid Windows folder name ('/' and other forbidden characters become '-')."""
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", strip_mail_prefixes(subject))
+    name = re.sub(r"\s+", " ", name).strip(" .-")
+    return name[:100].rstrip(" .") or "New Job"
+
+
+def jobs_month_folder(today=None) -> str:
+    """<jobs_root>\\<month number>, e.g. Gawda\\11 in November, Gawda\\12 in December."""
+    today = today or datetime.date.today()
+    return os.path.join(config.DOWNLOAD["jobs_root"], str(today.month))
+
+
+def find_existing_job_folder(subject: str):
+    """An existing job folder (in any month folder) whose name matches the subject, else None."""
+    key, root = subject_key(subject), config.DOWNLOAD["jobs_root"]
+    if not os.path.isdir(root):
+        return None
+    for month in os.listdir(root):
+        month_dir = os.path.join(root, month)
+        if not os.path.isdir(month_dir):
+            continue
+        for job in os.listdir(month_dir):
+            if os.path.isdir(os.path.join(month_dir, job)) and subject_key(job) == key:
+                return os.path.join(month_dir, job)
+    return None
+
+
+def list_mail_jobs(mails: list) -> list:
+    """
+    Groups emails with attachments by subject (RE:/FW: ignored). Newest group first.
+    Each job: {key, folder_name, mails (newest first), files [names], existing}.
+    """
+    jobs = {}
+    for m in mails:  # newest first
+        atts = outlook_mail.real_attachments(m["item"])
+        if not atts:
+            continue
+        key = subject_key(m["subject"])
+        job = jobs.setdefault(key, {"key": key, "folder_name": safe_folder_name(m["subject"]),
+                                    "subject": m["subject"].strip(), "mails": [], "files": []})
+        job["mails"].append(m)
+        job["files"] += [a.FileName for a in atts]
+    out = list(jobs.values())[: config.DOWNLOAD["max_jobs_listed"]]
+    for job in out:
+        job["existing"] = find_existing_job_folder(job["subject"])
+    return out
+
+
+def _sha1(path: str) -> str:
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def content_fingerprint(path: str):
+    """
+    Hash of what a file CONTAINS, so the same report re-saved / re-sent with different bytes still counts as
+    a duplicate: Excel = every sheet's cell values, Word = all text + embedded images. Other files / errors: None.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    h = hashlib.sha1()
+    try:
+        if ext in (".xlsx", ".xls", ".xlsm"):
+            sheets = pd.read_excel(path, sheet_name=None, header=None)
+            for name in sorted(sheets):
+                h.update(name.encode("utf-8"))
+                h.update(sheets[name].to_csv(index=False, header=False).encode("utf-8"))
+        elif ext == ".docx":
+            doc = Document(path)
+            h.update("".join(doc.element.body.itertext()).encode("utf-8"))
+            blobs = sorted(hashlib.sha1(p.blob).hexdigest() for p in doc.part.package.parts
+                           if p.partname.startswith("/word/media/"))
+            h.update("|".join(blobs).encode("utf-8"))
+        else:
+            return None
+    except Exception:
+        return None
+    return h.hexdigest()
+
+
+def _content_key(c: dict):
+    return ("c", os.path.splitext(c["name"])[1].lower(), c["fp"]) if c.get("fp") else None
+
+
+def download_job(job: dict, progress=None) -> dict:
+    """
+    Saves the job's attachments (from every email with that subject) into its job folder:
+    an existing folder with the same name, else <jobs_root>\\<month>\\<subject>.
+    - duplicates (same bytes, or same content inside: Excel cell values / Word text + images) are saved once,
+      from the newest email, and reported
+    - files already in the folder are never overwritten (only missing ones are added)
+    - Excel files with no year ordinal in their name get their dates added: DT '(6-5-2026)', Weekly '(2024-2025)'
+    - if names still clash (same name, different content - in the emails or vs. a file already in the folder),
+      those files get the email date added, last resort (1), (2)...
+    Returns {folder, created, saved, skipped, duplicates: [(name, email_time, same_as)], renamed: [(old, new)],
+             dated: [(old, new)], docx: [unique .docx names], excel: {name: (kind, year, date)},
+             newest: {'dt'/'weekly': path}}.
+    """
+    folder = job["existing"] or os.path.join(jobs_month_folder(), job["folder_name"])
+    created = not os.path.isdir(folder)
+    os.makedirs(folder, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix="kpi_dl_")
+    try:
+        # 1. Download everything to a temp folder (short paths), newest email first
+        collected = []
+        for i, m in enumerate(job["mails"]):
+            for j, att in enumerate(outlook_mail.real_attachments(m["item"])):
+                name = att.FileName
+                if progress:
+                    progress(f"Downloading {name} ...")
+                tmp_path = os.path.join(tmp, f"{i}_{j}{os.path.splitext(name)[1]}")
+                att.SaveAsFile(tmp_path)
+                collected.append({"name": name, "orig": name, "tmp": tmp_path, "sha1": _sha1(tmp_path),
+                                  "received": m["received"], "order": len(collected)})
+
+        # 2. Read each file: content fingerprint + (Excel) kind and date inside
+        for c in collected:
+            if progress:
+                progress(f"Checking {c['name']} ...")
+            c["fp"] = content_fingerprint(c["tmp"])
+            if os.path.splitext(c["name"])[1].lower() in (".xlsx", ".xls", ".xlsm"):
+                d = excel_details(c["tmp"])
+                c["kind"], c["year"], c["date"], c["start"] = d["kind"], d["year"], d["date"], d["start"]
+                c["tag"] = excel_date_tag(d)
+
+        # 3. Drop real duplicates (the newest email's copy is kept)
+        unique, duplicates, seen = [], [], {}
+        for c in collected:
+            keys = [k for k in (("b", c["sha1"]), _content_key(c)) if k]
+            first = next((seen[k] for k in keys if k in seen), None)
+            if first is not None:
+                duplicates.append((c["orig"], c["received"], first["orig"]))
+                continue
+            for k in keys:
+                seen[k] = c
+            unique.append(c)
+
+        # 4. Already in the job folder (same bytes or same content) -> skipped, never overwritten
+        in_folder = {f.lower(): os.path.join(folder, f) for f in os.listdir(folder)
+                     if os.path.isfile(os.path.join(folder, f)) and not f.startswith("~$")}
+        folder_keys = {("b", _sha1(p)): p for p in in_folder.values()}  # key -> path of the file in the folder
+        skipped, new = [], []
+        for c in unique:
+            c["path"] = folder_keys.get(("b", c["sha1"]))
+            (skipped if c["path"] else new).append(c)
+        if any(c["fp"] for c in new):  # content check only when needed (reading files is slow)
+            if progress:
+                progress("Comparing with the files already in the folder ...")
+            for p in in_folder.values():
+                fp = content_fingerprint(p)
+                if fp:
+                    folder_keys[("c", os.path.splitext(p)[1].lower(), fp)] = p
+            for c in new:
+                c["path"] = folder_keys.get(_content_key(c))
+            skipped += [c for c in new if c["path"]]
+            new = [c for c in new if not c["path"]]
+
+        # 5a. Excel files with no year ordinal in their name get their dates: '(6-5-2026)' / '(2024-2025)'
+        dated = []
+        for c in new:
+            stem, ext = os.path.splitext(c["name"])
+            if c.get("tag") and not find_ordinal(stem) and f"({c['tag']})" not in stem:
+                c["name"] = f"{stem.rstrip()} ({c['tag']}){ext}"
+                dated.append(c)
+
+        # 5b. Still the same name but different content: add the date from inside each file to its name
+        renamed, groups = [], {}
+        for c in new:
+            groups.setdefault(c["name"].lower(), []).append(c)
+        for low, same in groups.items():
+            if len(same) < 2 and low not in in_folder:
+                continue  # name is unique - kept exactly as sent
+            tags = [c.get("tag") if f"({c.get('tag')})" not in c["name"] else None for c in same]
+            if None in tags or len(set(tags)) < len(tags):
+                tags = [f"email {c['received']:%d-%m-%Y}" for c in same]
+                if len(set(tags)) < len(tags):
+                    tags = [str(n) for n in range(1, len(same) + 1)]
+            for c, tag in zip(same, tags):
+                stem, ext = os.path.splitext(c["name"])
+                base, name, n = f"{stem.rstrip()} ({tag})", f"{stem.rstrip()} ({tag}){ext}", 2
+                while name.lower() in in_folder:
+                    name, n = f"{base} ({n}){ext}", n + 1
+                c["name"] = name
+                renamed.append((c["orig"], name))
+                c["clash"] = True
+        dated = [(c["orig"], c["name"]) for c in dated if not c.get("clash")]
+
+        # 6. Copy into the job folder
+        for c in new:
+            c["path"] = os.path.join(folder, c["name"])
+            shutil.copyfile(c["tmp"], c["path"])
+        saved = [c["name"] for c in new]
+        skipped = [c["orig"] for c in skipped]
+
+        # Excel info for every file of this job now in the folder (newly saved or already there)
+        excel = {os.path.basename(c["path"]): (c["kind"], c["year"], c["date"]) for c in unique if "kind" in c}
+        docx = [c["orig"] for c in unique if c["orig"].lower().endswith(".docx")]
+
+        # 7. File to auto-load per kind: the latest date inside (whatever email it came in); tie -> newest email
+        newest = {}
+        for kind in ("dt", "weekly"):
+            present = [c for c in unique if c.get("kind") == kind and os.path.exists(c["path"])]
+            if present:
+                best = max(present, key=lambda c: (c["date"] or pd.Timestamp.min, -c["order"]))
+                newest[kind] = best["path"]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return {"folder": folder, "created": created, "saved": saved, "skipped": skipped, "duplicates": duplicates,
+            "renamed": renamed, "dated": dated, "docx": docx, "excel": excel, "newest": newest}
+
+
+def check_job_folder(folder: str) -> list:
+    """Checklist of the expected inputs in a job folder: [(ok, text)]."""
+    excel = [os.path.join(folder, f) for f in os.listdir(folder)
+             if f.lower().endswith((".xlsx", ".xls", ".xlsm")) and not f.startswith("~$")]
+    kinds = {p: excel_info(p)[0] for p in excel}
+    dts = [p for p, k in kinds.items() if k == "dt"]
+    weeklies = [p for p, k in kinds.items() if k == "weekly"]
+    kmz = google_earth.find_source_kmz(folder)
+    report, _, _ = find_previous_report(folder)
+    final, _, final_reason = find_final_report(folder)
+    names = lambda ps: ", ".join(os.path.basename(p) for p in ps)
+    return [
+        (bool(dts), f"Drive Test Excel: {names(dts)}" if dts else "Drive Test Excel: NOT found"),
+        (bool(weeklies), f"Weekly OSS Excel: {names(weeklies)}" if weeklies else "Weekly OSS Excel: NOT found"),
+        (bool(kmz), f"KMZ: {names(kmz)}" if kmz else "KMZ: NOT found"),
+        (bool(report), f"KPI report (مؤشرات الجودة): {os.path.basename(report)}" if report
+         else "KPI report (مؤشرات الجودة): NOT found"),
+        (bool(final), f"Final report (نهائى): {os.path.basename(final)}" if final
+         else f"Final report (نهائى): NOT found ({final_reason})"),
+    ]
+
+
+# ==========================================
+# MULTI-YEAR JOBS: which report years can be made from the files in a job folder, then make them in a chain
+# ==========================================
+def _d(ts) -> str:
+    return f"{ts.day}/{ts.month}/{ts.year}" if ts is not None else "?"
+
+
+def plan_job_years(folder: str) -> dict:
+    """
+    Works out which report years can be made from the files in a job folder:
+    - last year's reports (KPI 'مؤشرات الجودة' + final 'نهائي') give the starting year (name, else text)
+    - Drive Test files (sorted by drive-test day) and Weekly files (sorted by last week) are paired in order:
+      oldest pair -> next year, the following pair -> the year after ...
+    Returns {folder, kpi, final, kmz, base_idx, years: [{idx, dt, weekly, dt_date, wk_start, wk_end}],
+             warnings: [...], error: str or None}.
+    """
+    ordinals = config.PREVIOUS_REPORT["ordinals"]
+    plan = {"folder": folder, "kpi": None, "final": None, "kmz": None, "base_idx": None,
+            "years": [], "warnings": [], "error": None}
+    warn = plan["warnings"].append
+
+    kpi, _, _ = find_previous_report(folder)
+    final, _, final_reason = find_final_report(folder)
+    plan["kpi"], plan["final"] = kpi, final
+    if not kpi and not final:
+        plan["error"] = "No last-year report (مؤشرات الجودة / نهائي) found in the job folder."
+        return plan
+    idx_k = report_ordinal(kpi)[0] if kpi else None
+    idx_f = report_ordinal(final)[0] if final else None
+    if idx_k is not None and idx_f is not None and idx_k != idx_f:
+        plan["error"] = (f"Last year's reports disagree on the year: KPI report = {ordinals[idx_k]}, "
+                         f"final report = {ordinals[idx_f]}. Fix the file name / text first.")
+        return plan
+    base = idx_k if idx_k is not None else idx_f
+    if base is None:
+        plan["error"] = "No year (السنة الأولى ...) found in last year's reports (name or text)."
+        return plan
+    plan["base_idx"] = base
+    if not kpi:
+        warn("KPI report (مؤشرات الجودة) not found - only the final report will be made.")
+    if not final:
+        warn(f"Final report (نهائي) not found ({final_reason}) - only the KPI report will be made.")
+
+    kmz = google_earth.find_source_kmz(folder)
+    if len(kmz) == 1:
+        plan["kmz"] = kmz[0]
+    else:
+        warn("No .kmz in the job folder - no maps will be made." if not kmz else
+             f"{len(kmz)} .kmz files in the job folder ({', '.join(os.path.basename(k) for k in kmz)}) - "
+             "no maps will be made (use Step 4 for each year).")
+
+    dts, weeklies = [], []
+    for f in sorted(os.listdir(folder)):
+        p = os.path.join(folder, f)
+        if not (os.path.isfile(p) and f.lower().endswith((".xlsx", ".xls", ".xlsm")) and not f.startswith("~$")):
+            continue
+        d = excel_details(p)
+        d["path"] = p
+        if d["kind"] in ("dt", "weekly") and d["date"] is None:
+            warn(f"No dates could be read inside {f} - not used.")
+        elif d["kind"] == "dt":
+            dts.append(d)
+        elif d["kind"] == "weekly":
+            weeklies.append(d)
+    dts.sort(key=lambda d: d["date"])
+    weeklies.sort(key=lambda d: d["date"])
+
+    n = min(len(dts), len(weeklies))
+    for extra in dts[n:] + weeklies[n:]:
+        kind = "Drive Test" if extra["kind"] == "dt" else "Weekly"
+        other = "Weekly" if extra["kind"] == "dt" else "Drive Test"
+        warn(f"{kind} file {os.path.basename(extra['path'])} has no matching {other} file - not used.")
+    for i in range(n):
+        idx = base + 1 + i
+        if idx >= len(ordinals):
+            warn(f"Year after {ordinals[-1]} is not supported - stopped at {ordinals[-1]}.")
+            break
+        dt, wk = dts[i], weeklies[i]
+        if wk["start"] is not None and dt["date"] < wk["start"]:
+            warn(f"{ordinals[idx]}: Drive Test {_d(dt['date'])} is before its Weekly data starts "
+                 f"({_d(wk['start'])}) - please check.")
+        existing = output_dir(folder, ordinal_idx=idx)
+        if os.path.isdir(existing) and any(f.lower().endswith(".docx") for f in os.listdir(existing)):
+            warn(f"'{os.path.basename(existing)}' already has reports - they will be overwritten.")
+        plan["years"].append({"idx": idx, "dt": dt["path"], "weekly": wk["path"], "dt_date": dt["date"],
+                              "wk_start": wk["start"], "wk_end": wk["date"]})
+    if not plan["years"]:
+        plan["error"] = (f"No complete pair of new Excel files: {len(dts)} Drive Test file(s), "
+                         f"{len(weeklies)} new Weekly file(s).")
+    return plan
+
+
+def describe_plan(plan: dict) -> str:
+    ordinals = config.PREVIOUS_REPORT["ordinals"]
+    lines = []
+    if plan["base_idx"] is not None:
+        lines.append(f"Last year's reports: {ordinals[plan['base_idx']]}")
+        for label, p in (("KPI", plan["kpi"]), ("Final", plan["final"]), ("KMZ", plan["kmz"])):
+            if p:
+                lines.append(f"   • {label}: {os.path.basename(p)}")
+    for y in plan["years"]:
+        lines.append(f"\n→ السنة {ordinals[y['idx']]}   (folder '{os.path.basename(output_dir(plan['folder'], ordinal_idx=y['idx']))}')")
+        lines.append(f"   • Drive Test ({_d(y['dt_date'])}): {os.path.basename(y['dt'])}")
+        lines.append(f"   • Weekly ({_d(y['wk_start'])} → {_d(y['wk_end'])}): {os.path.basename(y['weekly'])}")
+    if plan["warnings"]:
+        lines.append("")
+        lines += [f"⚠ {w}" for w in plan["warnings"]]
+    if plan["error"]:
+        lines.append(f"\n✗ {plan['error']}")
+    return "\n".join(lines)
+
+
+def _sheet_choice(path: str, section: str) -> dict:
+    """{sheet key: sheet} for a DT ("DT_CONFIG") or Weekly ("WEEKLY_CONFIG", key 'sheet_name') file."""
+    sheets = pd.ExcelFile(path).sheet_names
+    keys = ["sheet_name"] if section == "WEEKLY_CONFIG" else list(config.DT_CONFIG["sheets"])
+    return {k: match_sheet(sheets, section, k)[0] for k in keys}
+
+
+def _kmz_output_name(src_kmz: str) -> str:
+    """'<original> - EDITED.kmz' - also when the source is already last year's EDITED copy (no double suffix)."""
+    stem = os.path.splitext(os.path.basename(src_kmz))[0]
+    stem = re.sub(r"[\s_\-]*edited\s*$", "", stem, flags=re.IGNORECASE).rstrip()
+    return stem + config.GOOGLE_EARTH.get("kmz_edited_suffix", " - EDITED") + ".kmz"
+
+
+def generate_year(job: str, year: dict, kpi_src, final_src, kmz_src, word_path: str,
+                  parent_root=None, progress=None) -> dict:
+    """
+    Makes one report year into 'Edited - السنة X': KPI report (from kpi_src + this year's Weekly/DT data),
+    final report (from final_src), and - if kmz_src - the .txt + EDITED .kmz with this year's drive test.
+    Every report goes through the year check. Returns {idx, kpi, final, kmz, txt, png, problems, notes, warnings}.
+    """
+    idx = year["idx"]
+    say = progress or (lambda text: None)
+    ordinal = config.PREVIOUS_REPORT["ordinals"][idx]
+    res = {"idx": idx, "kpi": None, "final": None, "kmz": None, "txt": None, "png": None,
+           "problems": [], "notes": [], "warnings": [], "period_warnings": []}
+    year_dir = output_dir(job, create=True, ordinal_idx=idx)
+    dt_sheets = _sheet_choice(year["dt"], "DT_CONFIG")
+
+    if kpi_src:
+        say(f"السنة {ordinal}: charts + Drive Test metrics...")
+        out, note = next_report_path(kpi_src, target_idx=idx)
+        if note:
+            res["notes"].append(f"KPI report: {note}")
+        wk_sheet = _sheet_choice(year["weekly"], "WEEKLY_CONFIG")["sheet_name"]
+        image_map = generate_weekly_charts(year["weekly"], wk_sheet, res["warnings"], parent_root=parent_root)
+        text_map = extract_dt_metrics(year["dt"], dt_sheets, res["warnings"], parent_root=parent_root)
+        say(f"السنة {ordinal}: KPI report...")
+        filled = fill_template(word_path, text_map, image_map)
+        merge_into_previous_report(kpi_src, out, filled, res["warnings"], target_idx=idx)
+        res["kpi"], problems, notes = secure_report_folder(out)
+        res["problems"] += problems
+        res["notes"] += notes
+    if final_src:
+        say(f"السنة {ordinal}: final report (نهائي)...")
+        out, note = next_report_path(final_src, target_idx=idx)
+        if note:
+            res["notes"].append(f"Final report: {note}")
+        fr = generate_final_report(final_src, out, target_idx=idx)
+        res["warnings"] += [f"Final report: {w}" for w in fr["warnings"]]
+        res["final"], problems, notes = secure_report_folder(out)
+        res["problems"] += problems
+        res["notes"] += notes
+        res["period_warnings"] = check_period_vs_weekly(res["final"], year.get("wk_start"), year.get("wk_end"))
+    for label, path in (("KPI report", res["kpi"]), ("Final report", res["final"])):
+        if path and not res["problems"] and os.path.normcase(os.path.dirname(path)) != os.path.normcase(year_dir):
+            res["problems"].append(f"{label} was saved in '{os.path.basename(os.path.dirname(path))}' "
+                                   f"instead of '{os.path.basename(year_dir)}'")
+
+    if kmz_src and not res["problems"]:
+        say(f"السنة {ordinal}: Google Earth .txt + .kmz...")
+        points = extract_2g_points(year["dt"], dt_sheets["rx_2g"], res["warnings"], parent_root=parent_root)
+        cal_year, _ = detect_drive_test_year(points)
+        txt_name = txt_export_name(os.path.basename(job), cal_year, idx)
+        res["txt"] = os.path.join(year_dir, txt_name)
+        points.to_csv(res["txt"], sep="\t", index=False, encoding="utf-8")
+        out_kmz = os.path.join(year_dir, _kmz_output_name(kmz_src))
+        threshold = config.DT_CONFIG["thresholds"]["rx_min_dbm"]
+        google_earth.build_edited_kmz(kmz_src, points_to_records(points), threshold, out_kmz, txt_name)
+        res["kmz"] = out_kmz
+        res["png"] = os.path.join(year_dir, f"{os.path.basename(job)}.png")
+    return res
+
+
+def year_folders(job_folder: str) -> list:
+    """[(ordinal_idx, path)] of the 'Edited - السنة X' folders of a job, oldest year first."""
+    out = []
+    for d in output_dirs(job_folder):
+        hit = find_ordinal(os.path.basename(d))
+        if hit:
+            out.append((hit[1], d))
+    return sorted(out)
+
+
+def zip_year_folder(job_folder: str, idx: int, files: list, dest_dir: str) -> str:
+    """Zips one year's deliverables into '<job folder> - السنة X.zip' in dest_dir. Returns the zip path."""
+    import zipfile
+    name = f"{strip_ordinal_phrase(os.path.basename(job_folder))} - السنة {config.PREVIOUS_REPORT['ordinals'][idx]}.zip"
+    path = os.path.join(dest_dir, name)
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in files:
+            z.write(f, os.path.basename(f))
+    return path
 
 
 # ==========================================
@@ -597,12 +2545,32 @@ class TelecomReportGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Telecom Performance Report Generator")
-        self.root.geometry("780x770")
-        self.root.resizable(False, False)
+        self.root.geometry("870x840")
+        self.root.minsize(700, 400)
+        self.root.resizable(True, True)
+
+        # Scrollable body: all content lives in `body`; the scrollbar only shows when content is taller than the window
+        outer = tk.Frame(self.root)
+        outer.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(outer, highlightthickness=0)
+        self.vscroll = ttk.Scrollbar(outer, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.vscroll.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(self.canvas)
+        self.body = body
+        self._body_window = self.canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda e: self._update_scrollbar())
+        self.canvas.bind("<Configure>", self._on_canvas_resize)
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
 
         self.weekly_var = tk.StringVar()
         self.dt_var = tk.StringVar()
         self.word_var = tk.StringVar()
+
+        # Restore last-used Word template (only if the file still exists)
+        last_template = load_user_settings().get("word_template_path", "")
+        if last_template and os.path.isfile(last_template):
+            self.word_var.set(last_template)
 
         self.weekly_sheet_var = tk.StringVar(value=config.WEEKLY_CONFIG["sheet_name"])
         self.dt_sheet_vars = {
@@ -612,7 +2580,24 @@ class TelecomReportGUI:
 
         pad = {"padx": 8, "pady": 4}
 
-        file_frame = tk.LabelFrame(root, text="Step 1: Select Input & Template Files", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
+        # Step 0: download a new job's attachments from Outlook into its own folder
+        dl_frame = tk.LabelFrame(body, text="Step 0: Download a New Job from Outlook", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
+        dl_frame.pack(fill="x", padx=14, pady=(10, 4))
+        dl_btns = tk.Frame(dl_frame)
+        dl_btns.pack(anchor="w")
+        tk.Button(dl_btns, text="📥 Download Job Attachments from Outlook...", command=self.open_download_dialog,
+                  padx=8, pady=3).pack(side="left", padx=(0, 8))
+        tk.Button(dl_btns, text="🗓 Check a Job Folder for Years to Generate...", command=self.check_years_dialog,
+                  padx=8, pady=3).pack(side="left")
+        self.capture_queue = []  # multi-year: [{idx, kmz, png}] screenshots still to take
+        self.dl_label = tk.Label(
+            dl_frame, text=f"Pick an email from Inbox → {' → '.join(config.OUTLOOK['inbox_subfolder'])}; its attachments "
+                           f"are saved to a new folder in {jobs_month_folder()} named after the subject, then loaded below.",
+            fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=800
+        )
+        self.dl_label.pack(anchor="w", pady=(4, 0))
+
+        file_frame = tk.LabelFrame(body, text="Step 1: Select Input & Template Files", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
         file_frame.pack(fill="x", padx=14, pady=(10, 4))
 
         tk.Label(file_frame, text="Weekly OSS Report (.xlsx):", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", **pad)
@@ -622,12 +2607,45 @@ class TelecomReportGUI:
         tk.Label(file_frame, text="Drive Test Report (.xlsx):", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", **pad)
         tk.Entry(file_frame, textvariable=self.dt_var, width=54).grid(row=1, column=1, **pad)
         tk.Button(file_frame, text="Browse...", command=self.browse_dt).grid(row=1, column=2, **pad)
+        self.dt_autofill_label = tk.Label(file_frame, text="", fg="green", font=("Segoe UI", 9, "bold"))
+        self.dt_autofill_label.grid(row=1, column=3, sticky="w")
 
         tk.Label(file_frame, text="Word Template (.docx):", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", **pad)
         tk.Entry(file_frame, textvariable=self.word_var, width=54).grid(row=2, column=1, **pad)
         tk.Button(file_frame, text="Browse...", command=self.browse_word).grid(row=2, column=2, **pad)
 
-        sheet_frame = tk.LabelFrame(root, text="Step 2: Target Excel Sheets", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
+        # Previous-year report notice (filled after the Weekly file is selected)
+        self.prev_report = None  # dict(path, output_path, note) when last year's report is found
+        self.prev_report_label = tk.Label(
+            file_frame, text="", font=("Segoe UI", 9, "bold"), justify="left", anchor="w", wraplength=800
+        )
+        self.prev_report_label.grid(row=3, column=0, columnspan=4, sticky="w", padx=8, pady=(2, 4))
+
+        # Final committee report (تقرير نهائى) notice + generate-only button
+        self.final_report = None  # dict(path, output_path, note) when last year's final report is found
+        final_row = tk.Frame(file_frame)
+        final_row.grid(row=4, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
+        self.final_report_label = tk.Label(final_row, text="", font=("Segoe UI", 9, "bold"),
+                                           justify="left", anchor="w", wraplength=640)
+        self.final_report_label.pack(side="left")
+        self.final_only_btn = tk.Button(final_row, text="Generate نهائى only", command=self.generate_final_only,
+                                        padx=6, pady=1, state="disabled")
+        self.final_only_btn.pack(side="left", padx=(10, 0))
+
+        # Year ordinal: automatic (next year) or chosen manually - used for both reports' names and texts
+        self.AUTO_ORDINAL = "Auto (next year)"
+        year_row = tk.Frame(file_frame)
+        year_row.grid(row=5, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
+        tk.Label(year_row, text="Output year (ordinal):", font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.ordinal_var = tk.StringVar(value=self.AUTO_ORDINAL)
+        ordinal_combo = ttk.Combobox(year_row, textvariable=self.ordinal_var, state="readonly", width=18,
+                                     values=[self.AUTO_ORDINAL] + config.PREVIOUS_REPORT["ordinals"])
+        ordinal_combo.pack(side="left", padx=8)
+        ordinal_combo.bind("<<ComboboxSelected>>", lambda e: self.refresh_reports())
+        tk.Label(year_row, text="applies to both reports' file names and the year words inside them",
+                 fg="#555555", font=("Segoe UI", 8)).pack(side="left")
+
+        sheet_frame = tk.LabelFrame(body, text="Step 2: Target Excel Sheets", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
         sheet_frame.pack(fill="x", padx=14, pady=4)
 
         tk.Label(sheet_frame, text="Weekly OSS (12 Charts):", font=("Segoe UI", 9, "bold"), fg="#0F5C7E").grid(row=0, column=0, sticky="w", **pad)
@@ -650,7 +2668,7 @@ class TelecomReportGUI:
             cb.grid(row=idx, column=1, sticky="w", **pad)
             self.dt_combos[key] = cb
 
-        preview_frame = tk.LabelFrame(root, text="Step 3: Live Extracted Metrics & Column Match Warnings", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
+        preview_frame = tk.LabelFrame(body, text="Step 3: Live Extracted Metrics & Column Match Warnings", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
         preview_frame.pack(fill="x", padx=14, pady=4)
 
         self.preview_text = tk.Text(preview_frame, height=7, width=90, font=("Consolas", 9), bg="#F8F9FA", fg="#333333")
@@ -658,11 +2676,44 @@ class TelecomReportGUI:
         self.preview_text.insert(tk.END, "Browse a Drive Test report above to live-preview extracted KPI values here...")
         self.preview_text.config(state="disabled")
 
-        self.status_label = tk.Label(root, text="Ready. Select files to begin.", fg="#555555", font=("Segoe UI", 9))
+        # Step 4: Google Earth (2G points -> .txt + EDITED .kmz -> screenshot)
+        ge_frame = tk.LabelFrame(body, text="Step 4: Google Earth Map (2G Drive Test points)", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
+        ge_frame.pack(fill="x", padx=14, pady=4)
+        ge_btns = tk.Frame(ge_frame)
+        ge_btns.pack(anchor="w")
+        tk.Button(
+            ge_btns, text="① Export .txt + Build EDITED .kmz & Open Google Earth",
+            command=self.export_google_earth, padx=8, pady=3
+        ).pack(side="left", padx=(0, 8))
+        tk.Button(
+            ge_btns, text="② 📷 Capture Google Earth Screenshot",
+            command=self.capture_google_earth, padx=8, pady=3
+        ).pack(side="left")
+        self.ge_label = tk.Label(
+            ge_frame, text="Load a Drive Test file first, then press ①. Check the map in Google Earth, then press ②.",
+            fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=800
+        )
+        self.ge_label.pack(anchor="w", pady=(4, 0))
+
+        # Step 5: Outlook Reply-All with the 4 deliverables (opened for review, never sent automatically)
+        mail_frame = tk.LabelFrame(body, text="Step 5: Reply to the Request Email (Outlook)", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
+        mail_frame.pack(fill="x", padx=14, pady=4)
+        tk.Button(
+            mail_frame, text="📧 Find Request Email & Open Reply-All with Attachments",
+            command=self.reply_by_email, padx=8, pady=3
+        ).pack(anchor="w")
+        self.mail_label = tk.Label(
+            mail_frame, text=f"Searches Inbox → {' → '.join(config.OUTLOOK['inbox_subfolder'])} for the latest email whose subject "
+                             "matches this job folder's name. You review the reply and press Send yourself.",
+            fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=800
+        )
+        self.mail_label.pack(anchor="w", pady=(4, 0))
+
+        self.status_label = tk.Label(body, text="Ready. Select files to begin.", fg="#555555", font=("Segoe UI", 9))
         self.status_label.pack(pady=(4, 2))
 
         self.run_btn = tk.Button(
-            root,
+            body,
             text="Generate Updated Word Report",
             command=self.run_pipeline,
             bg="#0F5C7E",
@@ -673,32 +2724,744 @@ class TelecomReportGUI:
         )
         self.run_btn.pack(pady=(2, 10))
 
+    # ---------- Google Earth ----------
+    def export_google_earth(self):
+        dt_path = self.dt_var.get().strip()
+        if not dt_path or not os.path.isfile(dt_path):
+            messagebox.showwarning("No Drive Test File", "Please select (or autofill) the Drive Test Excel file first.")
+            return
+        folder = os.path.dirname(os.path.abspath(dt_path))
+        folder_name = os.path.basename(folder)
+        if not self._confirm_names(lambda: match_checks(dt=dt_path, metrics=False,
+                                                        dt_sheets={"rx_2g": self.dt_sheet_vars["rx_2g"].get()})):
+            return
+        sheet = self.dt_sheet_vars["rx_2g"].get()
+        warnings_list = []
+        try:
+            points = extract_2g_points(dt_path, sheet, warnings_list, parent_root=self.root)
+            year, year_note = detect_drive_test_year(points)
+            out_hit = find_ordinal(os.path.basename(self._job_output_dir(folder)))
+            txt_name = txt_export_name(folder_name, year, out_hit[1] if out_hit else None)
+            lines = []
+
+            # 1. Find the original .kmz and check it has exactly ONE main folder (stop otherwise)
+            sources = google_earth.find_source_kmz(folder)
+            if len(sources) != 1:
+                reason = "No original .kmz" if not sources else f"{len(sources)} original .kmz files"
+                src = filedialog.askopenfilename(
+                    title=f"{reason} found - select the ORIGINAL .kmz to use",
+                    initialdir=folder, filetypes=[("Google Earth KMZ", "*.kmz")]
+                )
+                if not src:
+                    self.ge_label.config(fg="#B25900", text="⚠ No .kmz selected - operation cancelled.")
+                    return
+            else:
+                src = sources[0]
+            try:
+                main_folder = google_earth.get_main_folder(src)
+            except google_earth.KmzStructureError as e:
+                self.ge_label.config(fg="red", text=f"✗ Stopped - nothing was exported.\n{e}")
+                messagebox.showerror("KMZ Structure Problem", f"{e}\n\nOperation stopped - nothing was exported.")
+                return
+
+            # 2. Tab-delimited .txt named with the drive test year (saved in the 'Edited' sub-folder)
+            out_dir = self._job_output_dir(folder, create=True)
+            txt_path = os.path.join(out_dir, txt_name)
+            points.to_csv(txt_path, sep="\t", index=False, encoding="utf-8")
+            lines.append(f"✓ Exported {len(points)} points → {txt_name}")
+            if year_note:
+                lines.append(f"⚠ {year_note}")
+
+            # 3. EDITED .kmz: points placed inside the main folder (like Google Earth's .txt import)
+            out_kmz = os.path.join(out_dir, os.path.basename(google_earth.edited_kmz_path(src)))
+            threshold = config.DT_CONFIG["thresholds"]["rx_min_dbm"]
+            try:
+                counts = google_earth.build_edited_kmz(src, points_to_records(points), threshold, out_kmz, txt_name)
+            except PermissionError:
+                raise ReportAutomationError(
+                    f"Could not write:\n{out_kmz}\n\nIt may be open/locked (e.g. by Google Earth). Close it and try again."
+                )
+            where = f"inside folder '{main_folder}'" if main_folder else "at the top level (the .kmz has no folder)"
+            lines.append(f"✓ {os.path.basename(out_kmz)}: '{txt_name}' added {where} - "
+                         f"{counts['good']} green ≥ {threshold:g} dBm, {counts['bad']} red < {threshold:g} dBm")
+            if counts["hidden"]:
+                lines.append(f"✓ Older point sets hidden (untick → tick in Google Earth to show them): "
+                             f"{', '.join(counts['hidden'])}")
+            if not main_folder:
+                warnings_list.append("The .kmz has no main folder - points were added at the top level.")
+
+            # 3. Open in Google Earth Pro (it flies straight to the route)
+            google_earth.open_in_google_earth(out_kmz)
+            lines.append("→ Opening in Google Earth Pro... When the map looks good, press ② to save the screenshot.")
+            if warnings_list:
+                lines += [f"⚠ {w}" for w in dict.fromkeys(warnings_list)]
+            self.ge_label.config(fg="green" if not warnings_list else "#B25900", text="\n".join(lines))
+        except ReportAutomationError as e:
+            messagebox.showerror("Google Earth Export Error", str(e))
+        except Exception as e:
+            messagebox.showerror("Google Earth Export Error", f"{e}\n\nDetails:\n{traceback.format_exc()}")
+
+    def capture_google_earth(self):
+        queued = self.capture_queue[0] if self.capture_queue else None
+        dt_path = self.dt_var.get().strip()
+        if not dt_path and not queued:
+            messagebox.showwarning("No Drive Test File", "Please select the Drive Test Excel file first.")
+            return
+        hwnd = google_earth.find_google_earth_window()
+        if not hwnd:
+            messagebox.showwarning("Google Earth Not Found", "Google Earth Pro is not open. Press ① first.")
+            return
+        if queued:  # multi-year: screenshot of the year currently opened in Google Earth
+            out_png = queued["png"]
+        else:
+            folder = os.path.dirname(os.path.abspath(dt_path))
+            out_png = os.path.join(self._job_output_dir(folder, create=True), f"{os.path.basename(folder)}.png")
+            if os.path.exists(out_png) and not messagebox.askyesno("Overwrite?",
+                                                                   f"Replace the existing screenshot?\n\n{out_png}"):
+                return
+        google_earth.bring_to_front(hwnd)
+
+        def grab():  # give Google Earth a moment to come to the front and redraw
+            try:
+                w, h = google_earth.capture_google_earth(hwnd, out_png)
+                self.root.lift()
+                self.ge_label.config(fg="green", text=f"✓ Screenshot saved ({w}×{h}) → {out_png}")
+                if queued:
+                    self.capture_queue.pop(0)
+                    self._open_next_capture(after_first=True)
+            except Exception as e:
+                messagebox.showerror("Screenshot Error", f"{e}\n\nDetails:\n{traceback.format_exc()}")
+
+        self.root.after(800, grab)
+
+    # ---------- Multi-year jobs ----------
+    def _open_next_capture(self, after_first: bool = False):
+        """Opens the next year's .kmz of the multi-year screenshot queue in Google Earth."""
+        ordinals = config.PREVIOUS_REPORT["ordinals"]
+        if not self.capture_queue:
+            if after_first:
+                self.ge_label.config(fg="green", text=self.ge_label.cget("text") +
+                                     "\n✓ All years' screenshots are done - Step 5 can now reply with one .zip per year.")
+            return
+        nxt = self.capture_queue[0]
+        if after_first:
+            messagebox.showinfo(
+                "Next Year's Map",
+                f"Google Earth will now open the السنة {ordinals[nxt['idx']]} map.\n\n"
+                "In Google Earth's Places panel, untick (or delete) the previous year's file first, "
+                "so only this year's points are visible. Then press ② again.")
+        google_earth.open_in_google_earth(nxt["kmz"])
+        left = len(self.capture_queue)
+        self.ge_label.config(fg="#0F5C7E", text=(
+            f"→ Screenshot for السنة {ordinals[nxt['idx']]} ({left} left): Google Earth is opening "
+            f"{os.path.basename(nxt['kmz'])}.\n   Check the map, then press ② - it is saved to "
+            f"{os.path.basename(os.path.dirname(nxt['png']))}\\{os.path.basename(nxt['png'])}"))
+
+    def _confirm_names(self, build_checks) -> bool:
+        """Shows the review window for sheet/column names that are not known yet. False = cancelled."""
+        for _ in range(3):  # again after a sheet change: that sheet's columns are checked too
+            try:
+                guesses = find_match_guesses(build_checks())
+            except Exception:
+                return True  # the normal run reports any real file problem
+            if not guesses:
+                return True
+            chosen = review_match_guesses(self.root, guesses)
+            if chosen is None:
+                self.status_label.config(text="Cancelled - the new sheet/column names were not confirmed.",
+                                         fg="#B25900")
+                return False
+            for g, name in chosen:
+                if g["type"] == "sheet":
+                    self._set_sheet_var(g, name)
+        return True
+
+    def _set_sheet_var(self, g: dict, name: str):
+        """After a sheet was confirmed in the review window, select it in Step 1 if it is the loaded file's."""
+        if g["section"] == "WEEKLY_CONFIG":
+            if os.path.basename(self.weekly_var.get()) in g["files"]:
+                self.weekly_sheet_var.set(name)
+        elif g["key"] in self.dt_sheet_vars and os.path.basename(self.dt_var.get()) in g["files"]:
+            self.dt_sheet_vars[g["key"]].set(name)
+
+    def check_years_dialog(self):
+        current = self.weekly_var.get().strip() or self.dt_var.get().strip()
+        initial = os.path.dirname(current) if current else config.DOWNLOAD["jobs_root"]
+        folder = filedialog.askdirectory(title="Select the job folder", initialdir=initial)
+        if folder:
+            self.offer_multi_year(os.path.normpath(folder), auto=False)
+
+    def offer_multi_year(self, folder: str, auto: bool = True):
+        """
+        Works out which report years the job folder allows and asks before making them.
+        auto=True (right after a download): only asks when 2+ years can be made.
+        """
+        self.status_label.config(text="Checking which report years can be made...", fg="#0F5C7E")
+        self.root.update_idletasks()
+        try:
+            plan = plan_job_years(folder)
+        except Exception as e:
+            self.status_label.config(text=f"Year check failed: {e}", fg="red")
+            return
+        text = describe_plan(plan)
+        if auto and (plan["error"] or len(plan["years"]) < 2):
+            if plan["warnings"] and not plan["error"]:
+                self.dl_label.config(fg="#B25900", text=self.dl_label.cget("text") + "\n   Year plan:\n" +
+                                     "\n".join(f"   ⚠ {w}" for w in plan["warnings"]))
+            self.status_label.config(text="Job loaded - check Step 1, then generate.", fg="green")
+            return
+        if plan["error"] and not plan["years"]:
+            messagebox.showwarning("Cannot Generate Years", text)
+            self.status_label.config(text="No report year can be made from this folder.", fg="#B25900")
+            return
+        if not auto and plan["years"]:
+            # Fill Step 1 with the newest year's files (like a download does): Step 5 finds the job folder from them
+            newest = plan["years"][-1]
+            self.load_weekly(newest["weekly"], dt_path=newest["dt"])
+
+        win = tk.Toplevel(self.root)
+        win.title("Report Years Found")
+        win.geometry("820x480")
+        win.transient(self.root)
+        win.grab_set()
+        n = len(plan["years"])
+        tk.Label(win, text=f"{n} report year(s) can be made from the files in:\n{folder}", justify="left",
+                 font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", padx=10, pady=(8, 4))
+        box = tk.Text(win, font=("Segoe UI", 9), bg="#F8F9FA", wrap="word")
+        box.insert(tk.END, text + "\n\nEach year is made from the one before it (reports + .kmz). "
+                                  "Screenshots are taken at the end, one year at a time.")
+        box.config(state="disabled")
+        box.pack(fill="both", expand=True, padx=10)
+        btns = tk.Frame(win)
+        btns.pack(fill="x", padx=10, pady=8)
+
+        def go():
+            win.destroy()
+            self.run_multi_year(plan)
+
+        tk.Button(btns, text="Cancel", command=win.destroy, padx=10).pack(side="right")
+        tk.Button(btns, text=f"Generate {n} year(s)", command=go, padx=10, bg="#0F5C7E",
+                  fg="white").pack(side="right", padx=8)
+
+    def run_multi_year(self, plan: dict):
+        ordinals = config.PREVIOUS_REPORT["ordinals"]
+        word_path = self.word_var.get().strip()
+        if not word_path or not os.path.isfile(word_path):
+            messagebox.showwarning("No Word Template", "Please select the Word template (Step 1) first.")
+            return
+
+        def progress(text):
+            self.status_label.config(text=text, fg="#0F5C7E")
+            self.root.update_idletasks()
+
+        def checks():  # every year's files, before anything is generated
+            return [c for y in plan["years"]
+                    for c in match_checks(y["weekly"], None, y["dt"], None, ge=bool(plan["kmz"]))]
+
+        if not self._confirm_names(checks):
+            return
+
+        kpi, final, kmz = plan["kpi"], plan["final"], plan["kmz"]
+        results, lines, failed = [], [], False
+        for y in plan["years"]:
+            label = f"السنة {ordinals[y['idx']]}"
+            try:
+                r = generate_year(plan["folder"], y, kpi, final, kmz, word_path, self.root, progress)
+            except PermissionError as e:
+                lines.append(f"✗ {label}: a file is open in Word / Google Earth - close it and try again.\n   {e}")
+                failed = True
+                break
+            except Exception as e:
+                lines.append(f"✗ {label}: {e}")
+                failed = True
+                break
+            results.append(r)
+            lines.append(f"{'⛔' if r['problems'] else '✓'} {label} → {os.path.dirname(r['kpi'] or r['final'])}")
+            for p in (r["kpi"], r["final"], r["kmz"], r["txt"]):
+                if p:
+                    lines.append(f"      • {os.path.basename(p)}")
+            lines += [f"   ⛔ {p}" for p in r["problems"]]
+            lines += [f"   ⚠ {w}" for w in r["period_warnings"]]
+            lines += [f"   ⚠ {w}" for w in dict.fromkeys(r["warnings"])]
+            lines += [f"   ({n})" for n in r["notes"]]
+            if r["problems"]:
+                lines.append("   Stopped: the next year would be built on this one.")
+                failed = True
+                break
+            kpi, final, kmz = r["kpi"] or kpi, r["final"] or final, r["kmz"] or kmz
+
+        self.capture_queue = [{"idx": r["idx"], "kmz": r["kmz"], "png": r["png"]} for r in results
+                              if r["kmz"] and not r["problems"]]
+        if self.capture_queue:
+            lines.append(f"\nNext: {len(self.capture_queue)} screenshot(s). Google Earth opens the "
+                         f"السنة {ordinals[self.capture_queue[0]['idx']]} map now - check it and press ② in Step 4.")
+        summary = "\n".join(lines)
+        self.status_label.config(text="Multi-year generation " + ("stopped - see the message." if failed else "done."),
+                                 fg="red" if failed else "green")
+        period_issue = any(r["period_warnings"] for r in results)
+        if period_issue and not failed:
+            self.status_label.config(text="Multi-year generation done - but a PERIOD does not match the Weekly "
+                                          "data, see the message.", fg="#B25900")
+        (messagebox.showerror if failed else messagebox.showwarning if period_issue else messagebox.showinfo)(
+            "Multi-Year Reports", summary)
+        if self.capture_queue:
+            self._open_next_capture()
+
+    # ---------- Outlook: download a new job ----------
+    def open_download_dialog(self):
+        self.dl_label.config(fg="#555555", text="Reading Outlook...")
+        self.root.update_idletasks()
+        try:
+            ol_folder = outlook_mail.get_inbox_subfolder(config.OUTLOOK["inbox_subfolder"])
+            jobs = list_mail_jobs(outlook_mail.list_mails(ol_folder, config.OUTLOOK["max_emails_scanned"]))
+        except outlook_mail.OutlookError as e:
+            self.dl_label.config(fg="red", text=f"✗ {e}")
+            messagebox.showerror("Outlook Error", str(e))
+            return
+        if not jobs:
+            self.dl_label.config(fg="#B25900", text=f"⚠ No emails with attachments in '{ol_folder.Name}'.")
+            return
+        self.dl_label.config(fg="#555555", text=f"{len(jobs)} job(s) with attachments found - choose one.")
+
+        win = tk.Toplevel(self.root)
+        win.title("Download Job from Outlook")
+        win.geometry("900x520")
+        win.transient(self.root)
+        win.grab_set()
+        tk.Label(win, text=f"New folders are created in:  {jobs_month_folder()}", font=("Segoe UI", 9, "bold"),
+                 anchor="w").pack(fill="x", padx=10, pady=(8, 4))
+
+        cols = ("date", "subject", "emails", "files", "folder")
+        tree = ttk.Treeview(win, columns=cols, show="headings", height=12, selectmode="browse")
+        for col, title, width, anchor in (("date", "Latest email", 115, "w"), ("subject", "Subject → folder name", 420, "e"),
+                                          ("emails", "Emails", 55, "center"), ("files", "Files", 45, "center"),
+                                          ("folder", "Job folder", 200, "w")):
+            tree.heading(col, text=title)
+            tree.column(col, width=width, anchor=anchor, stretch=(col == "subject"))
+        for i, job in enumerate(jobs):
+            status = (f"Exists: {os.path.basename(os.path.dirname(job['existing']))}\\… (add missing)"
+                      if job["existing"] else "New")
+            tree.insert("", "end", iid=str(i), values=(
+                f"{job['mails'][0]['received']:%d/%m/%Y %H:%M}", job["folder_name"],
+                len(job["mails"]), len(job["files"]), status))
+        tree.pack(fill="both", expand=True, padx=10)
+
+        details = tk.Text(win, height=8, font=("Segoe UI", 9), bg="#F8F9FA", wrap="word")
+        details.pack(fill="x", padx=10, pady=6)
+
+        def show(_=None):
+            sel = tree.selection()
+            if not sel:
+                return
+            job = jobs[int(sel[0])]
+            lines = []
+            for m in job["mails"]:
+                lines.append(f"✉ {m['received']:%d/%m/%Y %H:%M}  {m['subject'].strip()}  —  {m['sender']}")
+                lines += [f"      • {a.FileName}" for a in outlook_mail.real_attachments(m["item"])]
+            if len(job["mails"]) > 1:
+                lines.append("ℹ Several emails share this subject: duplicate files are dropped (you'll be told which), "
+                             "and files sharing a name get the date from inside them added to their name.")
+            details.config(state="normal")
+            details.delete("1.0", tk.END)
+            details.insert(tk.END, "\n".join(lines))
+            details.config(state="disabled")
+
+        def download(_=None):
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("No Email Selected", "Select a job first.", parent=win)
+                return
+            job = jobs[int(sel[0])]
+            win.destroy()
+            self.download_job(job)
+
+        tree.bind("<<TreeviewSelect>>", show)
+        tree.bind("<Double-1>", download)
+        btns = tk.Frame(win)
+        btns.pack(fill="x", padx=10, pady=(0, 10))
+        tk.Button(btns, text="Cancel", command=win.destroy, padx=10).pack(side="right")
+        tk.Button(btns, text="📥 Download", command=download, padx=10, bg="#0F5C7E", fg="white").pack(side="right", padx=8)
+        tree.selection_set("0")
+        tree.focus("0")
+
+    def download_job(self, job: dict):
+        def progress(text):
+            self.dl_label.config(fg="#0F5C7E", text=text)
+            self.root.update_idletasks()
+        try:
+            res = download_job(job, progress)
+            progress("Checking the job folder...")
+            checks = check_job_folder(res["folder"])
+        except Exception as e:
+            self.dl_label.config(fg="red", text=f"✗ Download failed: {e}")
+            messagebox.showerror("Download Error", f"{e}\n\nDetails:\n{traceback.format_exc()}")
+            return
+
+        head = "✓ New folder created" if res["created"] else "✓ Existing folder - only missing files added"
+        lines = [f"{head}: {res['folder']}", f"   Saved {len(res['saved'])} file(s):"]
+        for name in res["saved"]:
+            kind, year, date = res["excel"].get(name, (None, None, None))
+            when = f"{date.day}/{date.month}/{date.year}" if date is not None else f"year {year or '?'}"
+            tag = f"  ← {'Drive Test' if kind == 'dt' else 'Weekly OSS (latest week)'}, {when}" if kind else ""
+            lines.append(f"      • {name}{tag}")
+        popup = []
+        if res["duplicates"]:
+            lines.append(f"   ⚠ {len(res['duplicates'])} duplicate file(s) dropped (same content as another attachment):")
+            for name, received, same_as in res["duplicates"]:
+                same = "" if same_as == name else f"  =  {same_as}"
+                lines.append(f"      • {name}  (email {received:%d/%m/%Y %H:%M}){same}")
+            popup.append(f"{len(res['duplicates'])} duplicate attachment(s) were found and skipped:\n" + "\n".join(
+                f"  • {n}  (email {r:%d/%m/%Y}){'' if s == n else '  = ' + s}" for n, r, s in res["duplicates"]))
+        if res.get("dated"):
+            lines.append("   ✎ No year in the name - the dates inside were added:")
+            lines += [f"      • {old}  →  {new}" for old, new in res["dated"]]
+        if res["renamed"]:
+            lines.append("   ⚠ Same file name, different content - renamed to tell them apart:")
+            lines += [f"      • {old}  →  {new}" for old, new in res["renamed"]]
+            popup.append("Files with the same name but different content were renamed:\n" + "\n".join(
+                f"  • {old}  →  {new}" for old, new in res["renamed"]))
+        if len(res["docx"]) > 2:
+            lines.append(f"   ⚠ {len(res['docx'])} different .docx files in the emails (normally 2): "
+                         + ", ".join(res["docx"]))
+            popup.append(f"{len(res['docx'])} different Word files were found in the emails (normally there are only 2):\n"
+                         + "\n".join(f"  • {n}" for n in res["docx"]))
+        if res["skipped"]:
+            lines.append(f"   Already in the folder (not overwritten): {len(res['skipped'])} file(s)")
+        lines.append("   Folder check:")
+        lines += [f"      {'✓' if ok else '✗'} {text}" for ok, text in checks]
+        for kind, label in (("dt", "Drive Test"), ("weekly", "Weekly OSS")):
+            versions = [d for k, _, d in res["excel"].values() if k == kind]
+            if len(versions) > 1 and res["newest"].get(kind):
+                dates = ", ".join(f"{d.day}/{d.month}/{d.year}" if d is not None else "?" for d in versions)
+                lines.append(f"   ⚠ {len(versions)} {label} files (dates: {dates}) - loaded the one with the latest date: "
+                             f"{os.path.basename(res['newest'][kind])}. Use Browse to pick another one.")
+        missing = [text for ok, text in checks if not ok]
+        warn = missing or any(line.startswith("   ⚠") for line in lines)
+        self.dl_label.config(fg="#B25900" if warn else "green", text="\n".join(lines))
+        if popup:
+            messagebox.showwarning("Download Notes", "\n\n".join(popup))
+
+        weekly = res["newest"].get("weekly")
+        if weekly:
+            self.load_weekly(weekly, dt_path=res["newest"].get("dt"))
+            self.status_label.config(text="Job downloaded and loaded - check Step 1, then generate.", fg="green")
+            self.offer_multi_year(res["folder"], auto=True)  # several years' files? offer to make them all
+        else:
+            messagebox.showwarning("Weekly File Not Found",
+                                   "The job was downloaded, but no Weekly OSS Excel file was recognised, "
+                                   "so nothing was loaded. Please browse for it manually.")
+
+    # ---------- Outlook ----------
+    def reply_by_email(self):
+        src = self.weekly_var.get().strip() or self.dt_var.get().strip()
+        if not src or not os.path.isfile(src):
+            messagebox.showwarning("No Job Folder", "Please select the Weekly OSS (or Drive Test) file first - "
+                                                    "its folder is the job folder.")
+            return
+        folder = os.path.dirname(os.path.abspath(src))
+        folder_name = os.path.basename(folder)
+        try:
+            files, notes = find_reply_attachments(folder)
+            self.mail_label.config(fg="#555555", text="Searching Outlook...")
+            self.root.update_idletasks()
+            ol_folder = outlook_mail.get_inbox_subfolder(config.OUTLOOK["inbox_subfolder"])
+            mails = outlook_mail.list_mails(ol_folder, config.OUTLOOK["max_emails_scanned"])
+            mail, score, match_note, closest = find_request_email(folder_name, mails)
+
+            if mail is None:
+                near = "\n".join(f"   • {m['subject'].strip()}  ({s:.0%})" for s, m in closest) or "   (folder is empty)"
+                msg = (f"No email in '{ol_folder.Name}' matches the folder name:\n   {folder_name}\n\n"
+                       f"Closest subjects:\n{near}\n\nRename the folder to match the subject and try again.")
+                self.mail_label.config(fg="red", text="✗ " + msg.replace("\n\n", "\n"))
+                messagebox.showwarning("Email Not Found", msg)
+                return
+
+            years = find_year_deliverables(folder)
+            ordinals = config.PREVIOUS_REPORT["ordinals"]
+            if years:  # several report years: one .zip per year
+                missing = [f"السنة {ordinals[idx]}: {label}" for idx, _, found, _ in years
+                           for label, path in found.items() if not path]
+                notes = [f"السنة {ordinals[idx]}: {n}" for idx, _, _, ns in years for n in ns]
+                listing = "\n".join(f"   • السنة {ordinals[idx]} ({sum(1 for p in found.values() if p)} files) "
+                                    f"from '{os.path.basename(d)}'" for idx, d, found, _ in years)
+                if not messagebox.askyesno(
+                        "Several Report Years",
+                        f"This job has {len(years)} report years - each one will be attached as its own .zip:\n\n"
+                        f"{listing}\n\nContinue?"):
+                    self.mail_label.config(fg="#B25900", text="⚠ Cancelled.")
+                    return
+            else:
+                missing = [label for label, path in files.items() if not path]
+            if missing and not messagebox.askyesno(
+                    "Missing Files",
+                    "These files were not found in the job folder:\n\n" + "\n".join(f"   • {m}" for m in missing) +
+                    "\n\nOpen the Reply-All anyway with the files that were found?"):
+                self.mail_label.config(fg="#B25900", text="⚠ Cancelled - missing: " + ", ".join(missing))
+                return
+
+            subject = strip_mail_prefixes(mail["subject"])
+            body_text = (config.OUTLOOK["reply_body"]
+                         .replace("{folder_name}", folder_name).replace("{subject}", subject))
+            if years:
+                zip_dir = tempfile.mkdtemp(prefix="kpi_zip_")  # Outlook copies the files when attaching
+                attachments = [zip_year_folder(folder, idx, [p for p in found.values() if p], zip_dir)
+                               for idx, _, found, _ in years if any(found.values())]
+            else:
+                attachments = [p for p in files.values() if p]
+            outlook_mail.open_reply_all(mail["item"], attachments, body_text)
+
+            lines = [f"✓ Reply-All opened for: \"{mail['subject'].strip()}\"",
+                     f"   from {mail['sender']} on {mail['received']:%d/%m/%Y %H:%M}  (match {score:.0%})",
+                     f"   Attached {len(attachments)} file(s):"]
+            lines += [f"      • {os.path.basename(p)}" for p in attachments]
+            warn = ([match_note] if match_note else []) + notes + ([f"Missing: {', '.join(missing)}"] if missing else [])
+            lines += [f"⚠ {w}" for w in warn]
+            lines.append("→ Review the email in Outlook and press Send.")
+            self.mail_label.config(fg="#B25900" if warn else "green", text="\n".join(lines))
+        except outlook_mail.OutlookError as e:
+            self.mail_label.config(fg="red", text=f"✗ {e}")
+            messagebox.showerror("Outlook Error", str(e))
+        except Exception as e:
+            self.mail_label.config(fg="red", text=f"✗ {e}")
+            messagebox.showerror("Outlook Error", f"{e}\n\nDetails:\n{traceback.format_exc()}")
+
+    # ---------- Scrolling helpers ----------
+    def _on_canvas_resize(self, event):
+        self.canvas.itemconfigure(self._body_window, width=event.width)  # content follows window width
+        self._update_scrollbar()
+
+    def _update_scrollbar(self):
+        """Shows the vertical scrollbar only when the content is taller than the window."""
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        needs_scroll = self.body.winfo_reqheight() > self.canvas.winfo_height()
+        if needs_scroll and not self.vscroll.winfo_ismapped():
+            self.vscroll.pack(side="right", fill="y", before=self.canvas)
+        elif not needs_scroll and self.vscroll.winfo_ismapped():
+            self.vscroll.pack_forget()
+            self.canvas.yview_moveto(0)
+
+    def _on_mousewheel(self, event):
+        widget = event.widget
+        # Ignore the wheel in other windows (column picker), the preview box and dropdown lists
+        if not isinstance(widget, tk.Widget) or widget.winfo_toplevel() is not self.root:
+            return
+        if isinstance(widget, (tk.Text, tk.Listbox)) or not self.vscroll.winfo_ismapped():
+            return
+        self.canvas.yview_scroll(int(-event.delta / 120), "units")
+
     def browse_weekly(self):
         path = filedialog.askopenfilename(title="Select Weekly OSS Excel File", filetypes=[("Excel Files", "*.xlsx *.xls")])
-        if not path:
-            return
+        if path:
+            self.load_weekly(path)
+
+    def load_weekly(self, path: str, dt_path=None):
+        """Loads the Weekly file, then auto-detects the DT file (or uses dt_path) and last year's reports."""
         try:
             xls = pd.ExcelFile(path)
             sheets = xls.sheet_names
             self.weekly_var.set(path)
             self.weekly_combo["values"] = sheets
-            matched = match_default_sheet(sheets, config.WEEKLY_CONFIG["sheet_name"])
+            matched = match_sheet(sheets, "WEEKLY_CONFIG", "sheet_name")[0]
             self.weekly_sheet_var.set(matched)
         except Exception as e:
             messagebox.showerror("File Read Error", f"Could not read sheets:\n{e}")
+            return
+        if dt_path and self.load_dt_file(dt_path):
+            self.dt_autofill_label.config(text="✓ Downloaded", fg="green")
+        else:
+            self.try_autofill_dt(path)
+        self.try_find_previous_report(path)
+        self.try_find_final_report(path)
+
+    # ---------- Year ordinal (Auto / manual) ----------
+    def _target_idx(self):
+        """None = automatic (next year), else the index of the manually chosen ordinal."""
+        choice = self.ordinal_var.get()
+        ordinals = config.PREVIOUS_REPORT["ordinals"]
+        return ordinals.index(choice) if choice in ordinals else None
+
+    def _want_idx(self, folder: str):
+        """Output year used to pick last year's file: the chosen ordinal, else the job folder's own ordinal."""
+        target = self._target_idx()
+        if target is not None:
+            return target
+        hit = find_ordinal(os.path.basename(folder))
+        return hit[1] if hit else None
+
+    def _job_output_dir(self, job_folder: str, create: bool = False) -> str:
+        """Where the Google Earth files go: the same 'Edited - السنة X' folder as this job's reports."""
+        for r in (self.prev_report, self.final_report):
+            if r and os.path.normcase(os.path.dirname(os.path.dirname(r["output_path"]))) == \
+                    os.path.normcase(os.path.abspath(job_folder)):
+                path = os.path.dirname(r["output_path"])
+                break
+        else:
+            path = output_dir(job_folder)
+        if create:
+            os.makedirs(path, exist_ok=True)
+        return path
+
+    def refresh_reports(self):
+        weekly = self.weekly_var.get().strip()
+        if weekly and os.path.isfile(weekly):
+            self.try_find_previous_report(weekly)
+            self.try_find_final_report(weekly)
+
+    # ---------- Final committee report (تقرير نهائى) ----------
+    def try_find_final_report(self, weekly_path: str):
+        self.final_report = None
+        self.final_only_btn.config(state="disabled")
+        if not getattr(config, "FINAL_REPORT", {}).get("enabled", False):
+            self.final_report_label.config(text="")
+            return
+        folder = os.path.dirname(os.path.abspath(weekly_path))
+        try:
+            best, valid, reason = find_final_report(folder, want_idx=self._want_idx(folder))
+        except OSError as e:
+            best, valid, reason = None, [], str(e)
+        if not best:
+            self.final_report_label.config(fg="#B25900", text=f"⚠ Final report (نهائى) NOT found ({reason}).")
+            return
+        output_path, note = next_report_path(best, self._target_idx())
+        self.final_report = {"path": best, "output_path": output_path, "note": note}
+        msg = (f"✓ Final report found: {os.path.basename(best)}\n"
+               f"     → Output: {os.path.basename(os.path.dirname(output_path))}\\{os.path.basename(output_path)}")
+        if len(valid) > 1:
+            msg += f"\n     ({len(valid)} final reports in folder - using the one before the output year)"
+        if note:
+            msg += f"\n     ⚠ {note}"
+        self.final_report_label.config(fg="#B25900" if note else "green", text=msg)
+        self.final_only_btn.config(state="normal")
+
+    def _run_final_report(self) -> str:
+        """Generates the EDITED final report. Returns a summary for the completion message ('' if none)."""
+        fr = self.final_report
+        if not fr or not os.path.isfile(fr["path"]):
+            return ""
+        try:
+            res = generate_final_report(fr["path"], fr["output_path"], self._target_idx())
+            saved, problems, notes = secure_report_folder(fr["output_path"])
+            fr["saved_path"] = saved
+            weekly = self.weekly_var.get().strip()
+            period_text = ""
+            if weekly and os.path.isfile(weekly):
+                wk = excel_details(weekly)
+                period_text = "".join(f"\n⚠ {w}" for w in check_period_vs_weekly(saved, wk["start"], wk["date"]))
+            text = (f"Final report (نهائى) saved to:\n{saved}{period_text}\n{describe_final_result(res)}\n"
+                    f"{describe_ordinal_check(problems, notes)}")
+            return ("⛔ " if problems else "") + text
+        except PermissionError:
+            return f"✗ Final report NOT saved - the file is open in Word, close it and try again:\n{fr['output_path']}"
+        except Exception as e:
+            return f"✗ Final report failed: {e}"
+
+    def generate_final_only(self):
+        fr = self.final_report
+        if not fr:
+            return
+        if os.path.exists(fr["output_path"]) and not messagebox.askyesno(
+                "File Already Exists", f"This file already exists:\n\n{fr['output_path']}\n\nOverwrite it?"):
+            return
+        summary = self._run_final_report()
+        ok = not summary.startswith(("✗", "⛔"))
+        period_issue = "PERIOD MISMATCH" in summary
+        self.status_label.config(text="Final report failed / year check failed." if not ok else
+                                 "Final report generated - but the PERIOD does not match the Weekly data." if period_issue
+                                 else "Final report generated.",
+                                 fg="red" if not ok else "#B25900" if period_issue else "green")
+        (messagebox.showerror if not ok else messagebox.showwarning if period_issue else messagebox.showinfo)(
+            "Final Report (نهائى)", summary)
+
+    def try_find_previous_report(self, weekly_path: str):
+        """Searches the Weekly file's folder for last year's 'مؤشرات الجودة' report containing the anchor phrase."""
+        self.prev_report = None
+        if not getattr(config, "PREVIOUS_REPORT", {}).get("enabled", False):
+            self.prev_report_label.config(text="")
+            return
+
+        folder = os.path.dirname(os.path.abspath(weekly_path))
+        try:
+            best, valid, n_name_hits = find_previous_report(folder, exclude_paths=[self.word_var.get().strip()],
+                                                            want_idx=self._want_idx(folder))
+        except OSError:
+            best, valid, n_name_hits = None, [], 0
+
+        if not best:
+            reason = ("no .docx with 'مؤشرات الجودة' in its name" if n_name_hits == 0
+                      else f"{n_name_hits} file(s) named 'مؤشرات الجودة' found, but none contain the anchor phrase")
+            self.prev_report_label.config(
+                fg="#B25900",
+                text=f"⚠ Previous report NOT found ({reason}). Output will be a new file from the template."
+            )
+            return
+
+        output_path, note = next_report_path(best, self._target_idx())
+        self.prev_report = {"path": best, "output_path": output_path, "note": note}
+        msg = (f"✓ Previous report found: {os.path.basename(best)}\n"
+               f"     → Output will be a copy of it: {os.path.basename(os.path.dirname(output_path))}\\"
+               f"{os.path.basename(output_path)}")
+        if len(valid) > 1:
+            msg += f"\n     ({len(valid)} matching reports in folder - using the one before the output year)"
+        if note:
+            msg += f"\n     ⚠ {note}"
+
+        # Scan the text that will be kept (up to the anchor phrase) for year ordinals
+        try:
+            doc = Document(best)
+            text_hits = find_text_ordinals(doc, stop_after=find_anchor_paragraph(doc)[0],
+                                           target_idx=self._target_idx())
+        except Exception:
+            text_hits = []
+        if text_hits:
+            n_change = sum(1 for h in text_hits if h["new"])
+            msg += f"\n     ✎ Year word(s) inside the report: {n_change} will be incremented"
+            for line in describe_text_ordinals(text_hits)[:4]:
+                msg += f"\n          {line}"
+            if len(text_hits) > 4:
+                msg += f"\n          ... and {len(text_hits) - 4} more"
+        else:
+            msg += "\n     (No year ordinal found inside the report text)"
+        needs_check = note or any(not h["new"] for h in text_hits)
+        self.prev_report_label.config(fg="#B25900" if needs_check else "green", text=msg)
+
+    def try_autofill_dt(self, weekly_path: str):
+        """Searches the Weekly file's folder for the Drive Test file and loads it if it validates."""
+        self.status_label.config(text="Searching folder for the Drive Test report...", fg="#0F5C7E")
+        self.root.update_idletasks()
+        try:
+            dt_path, n_candidates = find_dt_file_near(weekly_path)
+        except OSError:
+            dt_path, n_candidates = None, 0
+
+        if not dt_path:
+            self.dt_autofill_label.config(text="")
+            msg = ("No other Excel files found next to the Weekly report." if n_candidates == 0
+                   else f"Checked {n_candidates} Excel file(s) in the folder - none look like a Drive Test report.")
+            self.status_label.config(text=msg + " Please browse for it manually.", fg="#B25900")
+            return
+
+        if self.load_dt_file(dt_path):
+            self.dt_autofill_label.config(text="✓ Autofilled")
+            self.status_label.config(
+                text=f"Drive Test report autofilled: {os.path.basename(dt_path)}", fg="green"
+            )
 
     def browse_dt(self):
         path = filedialog.askopenfilename(title="Select Drive Test Excel File", filetypes=[("Excel Files", "*.xlsx *.xls")])
         if not path:
             return
+        self.dt_autofill_label.config(text="")
+        self.load_dt_file(path)
+
+    def load_dt_file(self, path: str) -> bool:
+        """Loads a Drive Test file into the UI and live-previews its metrics. Returns True on success."""
         try:
             xls = pd.ExcelFile(path)
             sheets = xls.sheet_names
             self.dt_var.set(path)
             for key, cb in self.dt_combos.items():
                 cb["values"] = sheets
-                default_target = config.DT_CONFIG["sheets"][key]
-                matched = match_default_sheet(sheets, default_target)
+                matched = match_sheet(sheets, "DT_CONFIG", key)[0]
                 self.dt_sheet_vars[key].set(matched)
 
             selected_sheets = {k: v.get() for k, v in self.dt_sheet_vars.items()}
@@ -714,7 +3477,7 @@ class TelecomReportGUI:
             )
             if warnings_list:
                 unique_warnings = list(dict.fromkeys(warnings_list))
-                preview_str += "\n\n⚠ COLUMN FALLBACK NOTICES:\n" + "\n".join(f"  - {w}" for w in unique_warnings)
+                preview_str += "\n\n⚠ GUESSED COLUMNS (you confirm them when you generate):\n" + "\n".join(f"  - {w}" for w in unique_warnings)
 
             self.preview_text.config(state="normal")
             self.preview_text.delete("1.0", tk.END)
@@ -725,16 +3488,25 @@ class TelecomReportGUI:
                 self.status_label.config(text=f"Loaded with {len(set(warnings_list))} column fallback notice(s).", fg="#B25900")
             else:
                 self.status_label.config(text="Drive Test report loaded and live-previewed successfully.", fg="#0F5C7E")
+            return True
 
         except ReportAutomationError as e:
             messagebox.showerror("Data / Configuration Error", str(e))
         except Exception as e:
             messagebox.showerror("File Read Error", f"Could not read Drive Test sheets:\n{e}")
+        return False
 
     def browse_word(self):
-        path = filedialog.askopenfilename(title="Select Word Template File", filetypes=[("Word Documents", "*.docx")])
+        current = self.word_var.get().strip()
+        initial_dir = os.path.dirname(current) if current and os.path.isdir(os.path.dirname(current)) else None
+        path = filedialog.askopenfilename(
+            title="Select Word Template File",
+            filetypes=[("Word Documents", "*.docx")],
+            initialdir=initial_dir
+        )
         if path:
             self.word_var.set(path)
+            save_user_setting("word_template_path", path)
 
     def run_pipeline(self):
         weekly_path = self.weekly_var.get().strip()
@@ -745,12 +3517,33 @@ class TelecomReportGUI:
             messagebox.showwarning("Missing Files", "Please select all three files before running.")
             return
 
+        if not self._confirm_names(lambda: match_checks(
+                weekly_path, self.weekly_sheet_var.get(), dt_path, {k: v.get() for k, v in self.dt_sheet_vars.items()})):
+            return
         selected_weekly_sheet = self.weekly_sheet_var.get()
         selected_dt_sheets = {k: v.get() for k, v in self.dt_sheet_vars.items()}
 
-        base_dir = os.path.dirname(word_path)
-        base_name = os.path.splitext(os.path.basename(word_path))[0]
-        output_path = os.path.join(base_dir, f"{base_name}_GENERATED.docx")
+        prev = self.prev_report if (self.prev_report and os.path.isfile(self.prev_report["path"])) else None
+        if prev:
+            output_path = prev["output_path"]
+            if os.path.exists(output_path) and not messagebox.askyesno(
+                "File Already Exists",
+                f"This file already exists:\n\n{output_path}\n\nOverwrite it?"
+            ):
+                return
+        else:
+            output_path = build_output_path(word_path, dt_path)
+
+        # Final committee report (independent of the Excel data) - generated first, reported at the end
+        fr = self.final_report if (self.final_report and os.path.isfile(self.final_report["path"])) else None
+        final_note = ""
+        if fr:
+            fr.pop("saved_path", None)
+        if fr and (not os.path.exists(fr["output_path"]) or messagebox.askyesno(
+                "File Already Exists", f"This file already exists:\n\n{fr['output_path']}\n\nOverwrite it?")):
+            self.status_label.config(text="Updating the final report (نهائى)...", fg="#0F5C7E")
+            self.root.update_idletasks()
+            final_note = "\n\n" + self._run_final_report()
 
         warnings_list = []
 
@@ -765,7 +3558,34 @@ class TelecomReportGUI:
 
             self.status_label.config(text="Populating Word template...", fg="#0F5C7E")
             self.root.update_idletasks()
-            populate_word_template(word_path, output_path, text_map, image_map)
+            year_changes = []
+            if prev:
+                filled = fill_template(word_path, text_map, image_map)
+                year_changes = merge_into_previous_report(prev["path"], output_path, filled, warnings_list,
+                                                          target_idx=self._target_idx())
+            else:
+                populate_word_template(word_path, output_path, text_map, image_map)
+            year_note = ""
+            if year_changes:
+                year_note = "\n\nYear words incremented inside the report:\n" + "\n".join(f"• {c}" for c in year_changes)
+            elif prev:
+                year_note = "\n\nNo year words were changed inside the report text."
+
+            # Year safety check: file name = text = 'Edited - السنة X' folder (wrong reports are moved out)
+            output_path, problems, notes = secure_report_folder(output_path)
+            year_note += "\n\nKPI report " + describe_ordinal_check(problems, notes)
+            final_saved = fr.get("saved_path") if fr else None
+            if final_saved and os.path.exists(final_saved) and not problems and \
+                    os.path.normcase(os.path.dirname(final_saved)) != os.path.normcase(os.path.dirname(output_path)):
+                problems.append("The KPI report and the final report (نهائى) ended up in different folders:\n"
+                                f"   {os.path.dirname(output_path)}\n   {os.path.dirname(final_saved)}")
+                year_note += f"\n⛔ {problems[-1]}"
+            year_note += final_note
+            if problems or "⛔" in final_note:
+                self.status_label.config(text="Generated - but the YEAR CHECK FAILED, see the message.", fg="red")
+                messagebox.showerror("Year Check Failed",
+                                     f"Report generated, but the year check failed:\n\n{output_path}{year_note}")
+                return
 
             unique_warnings = list(dict.fromkeys(warnings_list))
             warn_on_fallback = getattr(config, "COLUMN_MATCHING", {}).get("warn_on_fallback", True)
@@ -777,17 +3597,23 @@ class TelecomReportGUI:
                     "Report Complete (With Column Match Notices)",
                     f"Report generated and saved to:\n{output_path}\n\n"
                     f"Fallback column matching was used for {len(unique_warnings)} field(s):\n\n{warn_details}"
+                    f"{year_note}"
                 )
+            elif "PERIOD MISMATCH" in final_note:
+                self.status_label.config(text="Generated - but the final report PERIOD does not match the Weekly data.",
+                                         fg="#B25900")
+                messagebox.showwarning("Report Complete (Period Mismatch)",
+                                       f"Report generated and saved to:\n\n{output_path}{year_note}")
             else:
                 self.status_label.config(text="Success! Report generated.", fg="green")
-                messagebox.showinfo("Report Complete", f"Report successfully generated and saved to:\n\n{output_path}")
+                messagebox.showinfo("Report Complete", f"Report successfully generated and saved to:\n\n{output_path}{year_note}")
 
         except ReportAutomationError as e:
             self.status_label.config(text="Failed: Data validation error.", fg="red")
-            messagebox.showerror("Data / Configuration Error", str(e))
+            messagebox.showerror("Data / Configuration Error", f"{e}{final_note}")
         except Exception as e:
             self.status_label.config(text="Failed: Unexpected error.", fg="red")
-            messagebox.showerror("Unexpected Error", f"{str(e)}\n\nDetails:\n{traceback.format_exc()}")
+            messagebox.showerror("Unexpected Error", f"{str(e)}\n\nDetails:\n{traceback.format_exc()}{final_note}")
 
 
 if __name__ == "__main__":

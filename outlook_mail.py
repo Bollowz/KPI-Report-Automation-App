@@ -1,0 +1,113 @@
+"""
+Outlook (classic desktop app) helpers: find a mail folder inside the Inbox, list its emails,
+and open a Reply-All with attachments for review (never sends anything by itself).
+Requires pywin32 and the classic Outlook desktop app (the 'new Outlook' has no COM automation).
+"""
+import datetime
+import html
+import os
+import re
+
+OL_FOLDER_INBOX = 6
+OL_MAIL_ITEM = 43
+OL_FORMAT_HTML = 2
+
+
+class OutlookError(Exception):
+    pass
+
+
+def _outlook():
+    try:
+        import win32com.client
+    except ImportError:
+        raise OutlookError("The 'pywin32' package is not installed.\nRun:  .venv\\Scripts\\python.exe -m pip install pywin32")
+    try:
+        return win32com.client.Dispatch("Outlook.Application")
+    except Exception as e:
+        raise OutlookError(f"Could not connect to Outlook (is the classic Outlook desktop app installed?)\n\n{e}")
+
+
+def get_inbox_subfolder(path_parts: list):
+    """Inbox -> path_parts[0] -> path_parts[1] ... (folder names compared case-insensitively)."""
+    folder = _outlook().GetNamespace("MAPI").GetDefaultFolder(OL_FOLDER_INBOX)
+    for part in path_parts:
+        children = [f for f in folder.Folders]
+        match = next((f for f in children if f.Name.strip().lower() == part.strip().lower()), None)
+        if match is None:
+            names = ", ".join(f.Name for f in children) or "(none)"
+            raise OutlookError(f"Folder '{part}' was not found inside '{folder.Name}'.\n\nFolders there: {names}")
+        folder = match
+    return folder
+
+
+def _to_datetime(t) -> datetime.datetime:
+    return datetime.datetime(t.year, t.month, t.day, t.hour, t.minute, t.second)
+
+
+def list_mails(folder, limit: int = 500) -> list:
+    """Emails in the folder, newest first: [{item, subject, sender, sender_email, received}]."""
+    items = folder.Items
+    items.Sort("[ReceivedTime]", True)
+    out, it = [], items.GetFirst()
+    while it is not None and len(out) < limit:
+        try:
+            if it.Class == OL_MAIL_ITEM:
+                out.append({
+                    "item": it,
+                    "subject": it.Subject or "",
+                    "sender": it.SenderName or "",
+                    "sender_email": getattr(it, "SenderEmailAddress", "") or "",
+                    "received": _to_datetime(it.ReceivedTime),
+                })
+        except Exception:
+            pass  # unreadable / corrupt item - skip it
+        it = items.GetNext()
+    return out
+
+
+OL_BY_VALUE = 1  # a normal file attachment (not an embedded email / OLE object / link)
+PR_ATTACHMENT_HIDDEN = "http://schemas.microsoft.com/mapi/proptag/0x7FFE000B"
+_SIGNATURE_IMAGE = re.compile(r"^image\d+\.(png|jpe?g|gif|bmp|emz|wmz)$", re.IGNORECASE)
+
+
+def real_attachments(mail_item) -> list:
+    """The email's actual file attachments - signature / inline images are skipped."""
+    out = []
+    for att in mail_item.Attachments:
+        try:
+            if att.Type != OL_BY_VALUE:
+                continue
+            name = att.FileName or ""
+            try:
+                hidden = bool(att.PropertyAccessor.GetProperty(PR_ATTACHMENT_HIDDEN))
+            except Exception:
+                hidden = False  # property not set = a normal visible attachment
+            if hidden or _SIGNATURE_IMAGE.match(name):
+                continue
+            out.append(att)
+        except Exception:
+            continue
+    return out
+
+
+def open_reply_all(mail_item, attachments: list, body_text: str):
+    """Opens a Reply-All window with the files attached and the text above the quoted email (and signature)."""
+    reply = mail_item.ReplyAll()
+    for path in attachments:
+        reply.Attachments.Add(os.path.abspath(path))
+    reply.Display(False)  # shows the window and inserts the user's signature
+    if body_text:
+        if reply.BodyFormat == OL_FORMAT_HTML:
+            lines = "<br>".join(html.escape(line) for line in body_text.splitlines())
+            block = f'<div style="font-family:Calibri,Arial,sans-serif;font-size:11pt">{lines}<br><br></div>'
+            body = reply.HTMLBody
+            m = re.search(r"<body[^>]*>", body, re.IGNORECASE)
+            reply.HTMLBody = body[:m.end()] + block + body[m.end():] if m else block + body
+        else:
+            reply.Body = body_text + "\r\n\r\n" + reply.Body
+    try:
+        reply.GetInspector.Activate()  # bring the reply window to the front
+    except Exception:
+        pass
+    return reply

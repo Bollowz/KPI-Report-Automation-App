@@ -1,0 +1,26 @@
+{
+  "sheets": {
+    "DT_CONFIG": {
+      "rx_2g": [
+        "2G - received level"
+      ],
+      "rx_3g": [
+        "3G - received level"
+      ]
+    }
+  },
+  "columns": {
+    "DT_CONFIG": {
+      "setup_val": [
+        "Average session setup time (Sec)",
+        "Attach_Setup_Time_sec"
+      ],
+      "post_start": [
+        "HTTP Uplink Start"
+      ],
+      "post_end": [
+        "HTTP Uplink End"
+      ]
+    }
+  }
+}

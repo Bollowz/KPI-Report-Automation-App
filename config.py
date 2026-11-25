@@ -127,3 +127,99 @@ DT_CONFIG = {
         "{{DT_VOICE_SAMPLES_BELOW_2.8_%}}": "bad_polqa_pct"
     }
 }
+
+# ==========================================
+# 5. PREVIOUS YEAR REPORT (auto-detected next to the Weekly OSS file)
+# ==========================================
+PREVIOUS_REPORT = {
+    "enabled": True,
+    # File name must contain this (Arabic-normalized + fuzzy matched)
+    "name_keyword": "مؤشرات الجودة",
+    "name_fuzzy_cutoff": 0.8,
+    # Everything after this phrase is deleted, then the filled template is inserted right after it
+    "anchor_phrase": "short and long calls measurements that are intended to assess Call Drop Rate and Call Block Rate.",
+    # Year ordinals in file names, in order. The output name bumps to the next one.
+    "ordinals": [
+        "الأولى", "الثانية", "الثالثة", "الرابعة", "الخامسة",
+        "السادسة", "السابعة", "الثامنة", "التاسعة", "العاشرة"
+    ]
+}
+
+# ==========================================
+# 6. GOOGLE EARTH EXPORT (2G Drive Test points -> .txt + EDITED .kmz + screenshot)
+# ==========================================
+GOOGLE_EARTH = {
+    # Columns read from the DT '2G Idle - received level' sheet (RxLev uses DT_CONFIG "rx_2g_val" aliases)
+    "columns": {
+        "gps_time": ["Time"],
+        "gps_date": ["Date"],
+        "gps_lat":  ["Latitude", "Lat"],
+        "gps_lon":  ["Longitude", "Lon", "Long"]
+    },
+    # Icon of the drive-test points (no color = Google Earth's default white)
+    "icon_href": "http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png",
+    "icon_scale": 1.0,
+    "kmz_edited_suffix": " - EDITED",
+    "exe_paths": [
+        r"C:\Program Files\Google\Google Earth Pro\client\googleearth.exe",
+        r"C:\Program Files (x86)\Google\Google Earth Pro\client\googleearth.exe"
+    ]
+}
+
+# ==========================================
+# 7. OUTLOOK REPLY-ALL (attach the deliverables to the request email)
+# ==========================================
+OUTLOOK = {
+    # Inbox -> KPIs (add more names for deeper sub-folders, e.g. ["KPIs", "2026"])
+    "inbox_subfolder": ["KPIs"],
+    # Subject vs job-folder name (Arabic-normalized, RE:/FW: removed). The year ordinal must also match.
+    "subject_fuzzy_cutoff": 0.85,
+    # Optional: only consider emails whose sender name/address contains this text ("" = anyone)
+    "sender_filter": "Amr",
+    "max_emails_scanned": 500,
+    # Second deliverable .docx: its name must contain this word (plus _EDITED)
+    "final_report_keyword": "نهائى",
+    # Text placed above the quoted email. Placeholders: {folder_name}, {subject}
+    "reply_body": "Dear all,\n\nPlease find attached the KPI report for {folder_name}.\n\nBest regards,"
+}
+
+# ==========================================
+# 8. FINAL COMMITTEE REPORT (تقرير نهائى) - auto-detected next to the Weekly OSS file
+# ==========================================
+FINAL_REPORT = {
+    "enabled": True,
+    # File name must contain one of these (Arabic-normalized) AND a year ordinal (السنة الثانية ...)
+    "name_keywords": ["نهائى", "نهائي", "النهائى", "النهائي"],
+    # ...and its text must contain this phrase
+    "content_phrase": "لجنة استلام الشركات",
+    # Period phrases '<start> D/M/Y <joiner> D/M/Y' -> both years shifted by year_shift
+    "period_start": "في الفترة من",
+    "period_joiners": ["حتى", "الي", "إلى"],
+    "year_shift": 1,
+    # The (shifted) period must match the Weekly OSS file's first/last date: warn when either end is this many days off
+    "period_max_gap_days": 7,
+    # The date right after this phrase is set to TODAY on every generation (warning if the phrase is missing)
+    "report_date_phrase": "قامت اللجنة بإعداد هذا التقرير بتاريخ",
+    # The date right after each of these phrases is highlighted (to be changed later by someone else)
+    "highlight_phrases": ["طلب اللجنة بتاريخ", "الواردة من الشركة بتاريخ"],
+    "highlight_color": "yellow"
+}
+
+# ==========================================
+# 9. OUTPUT FOLDER - every generated file is saved in this sub-folder of the job folder
+# ==========================================
+OUTPUT = {
+    "subfolder": "Edited",
+    # When the generated report's name has a year ordinal, the folder is named after it, e.g. 'Edited - السنة الثالثة'
+    # A report whose name / text / folder years disagree is moved to the plain 'subfolder' instead.
+    "ordinal_folder_format": "{subfolder} - السنة {ordinal}"
+}
+
+# ==========================================
+# 10. DOWNLOAD NEW JOBS FROM OUTLOOK (Inbox -> OUTLOOK "inbox_subfolder")
+# ==========================================
+DOWNLOAD = {
+    # New job folders go to <jobs_root>\<current month number>\<email subject>  (e.g. Gawda\11\...)
+    "jobs_root": r"C:\Users\LENOVO\OneDrive - NTRA-EG\Gawda",
+    "max_jobs_listed": 40
+}
