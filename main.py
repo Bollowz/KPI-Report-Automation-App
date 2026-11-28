@@ -210,6 +210,91 @@ def review_match_guesses(parent_root, guesses: list):
 
 
 # ==========================================
+# RESULTS WINDOW: readable summary (one colored block per year)
+# ==========================================
+_RESULT_STYLES = {  # kind -> (prefix, color, font)
+    "file":    ("📄  ", "#222222", ("Segoe UI", 10)),
+    "mail":    ("✉  ", "#1E7B34", ("Segoe UI", 10)),
+    "warn":    ("⚠  ", "#B25900", ("Segoe UI", 10)),
+    "problem": ("⛔  ", "#C62828", ("Segoe UI", 10, "bold")),
+    "note":    ("ℹ  ", "#6B6B6B", ("Segoe UI", 9)),
+    "next":    ("➜  ", "#0F5C7E", ("Segoe UI", 10, "bold")),
+}
+_HEADER_COLORS = {"ok": "#0F5C7E", "warn": "#B25900", "fail": "#C62828"}
+
+
+def show_results_window(parent_root, title: str, sections: list, footer: list = None, intro: str = ""):
+    """
+    A scrollable, colored results window.
+    sections: [{title, state 'ok'|'warn'|'fail', subtitle, items: [(kind, text)]}], kinds as in _RESULT_STYLES.
+    footer: [(kind, text)] shown after the sections.
+    """
+    win = tk.Toplevel(parent_root)
+    win.title(title)
+    win.geometry("900x640")
+    win.minsize(600, 400)
+    win.transient(parent_root)
+    win.configure(bg="white")
+
+    frame = tk.Frame(win, bg="white")
+    frame.pack(fill="both", expand=True, padx=10, pady=(10, 0))
+    box = tk.Text(frame, wrap="word", bg="white", relief="flat", padx=12, pady=8, cursor="arrow",
+                  font=("Segoe UI", 10), spacing1=2, spacing3=2)
+    bar = tk.Scrollbar(frame, command=box.yview)
+    box.configure(yscrollcommand=bar.set)
+    bar.pack(side="right", fill="y")
+    box.pack(side="left", fill="both", expand=True)
+
+    for state, color in _HEADER_COLORS.items():
+        box.tag_configure(f"h_{state}", background=color, foreground="white", font=("Segoe UI", 12, "bold"),
+                          lmargin1=8, lmargin2=8, spacing1=6, spacing3=6)
+    box.tag_configure("subtitle", foreground="#6B6B6B", font=("Segoe UI", 9), lmargin1=12, lmargin2=12, spacing3=6)
+    box.tag_configure("intro", font=("Segoe UI", 10, "bold"), spacing3=8)
+    for kind, (_, color, font) in _RESULT_STYLES.items():
+        box.tag_configure(kind, foreground=color, font=font, lmargin1=24, lmargin2=44)
+    box.tag_configure("gap", font=("Segoe UI", 6))
+    box.tag_configure("sep", font=("Segoe UI", 2), background="#D9D9D9")
+
+    def add_items(items):
+        for kind, text in items:
+            prefix = _RESULT_STYLES.get(kind, ("", None, None))[0]
+            box.insert("end", prefix + text + "\n", kind if kind in _RESULT_STYLES else ())
+
+    if intro:
+        box.insert("end", intro + "\n", "intro")
+    for i, sec in enumerate(sections):
+        if i:
+            box.insert("end", "\n", "gap")
+            box.insert("end", "\n", "sep")
+            box.insert("end", "\n", "gap")
+        box.insert("end", sec["title"] + "\n", f"h_{sec.get('state', 'ok')}")
+        if sec.get("subtitle"):
+            box.insert("end", sec["subtitle"] + "\n", "subtitle")
+        files = [it for it in sec["items"] if it[0] == "file"]
+        others = [it for it in sec["items"] if it[0] != "file"]
+        add_items(files)
+        if files and others:
+            box.insert("end", "\n", "gap")
+        add_items(others)
+    if footer:
+        box.insert("end", "\n", "gap")
+        box.insert("end", "\n", "sep")
+        box.insert("end", "\n", "gap")
+        add_items(footer)
+    box.configure(state="disabled")
+
+    btns = tk.Frame(win, bg="white")
+    btns.pack(fill="x", padx=10, pady=10)
+    tk.Button(btns, text="OK", command=win.destroy, width=12, bg="#0F5C7E", fg="white",
+              font=("Segoe UI", 10, "bold")).pack(side="right")
+    win.bind("<Return>", lambda e: win.destroy())
+    win.bind("<Escape>", lambda e: win.destroy())
+    win.grab_set()
+    win.focus_set()
+    parent_root.wait_window(win)
+
+
+# ==========================================
 # RESILIENT SHEET & 4-TIER COLUMN RESOLVERS
 # ==========================================
 def match_default_sheet(available_sheets: list, target_name: str) -> str:
@@ -1683,13 +1768,18 @@ _RPR_AFTER_HIGHLIGHT = {qn(f"w:{t}") for t in ("u", "effect", "bdr", "shd", "fit
                                                 "cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath")}
 
 
-def _set_highlight(run, color: str):
+def _set_highlight(run, color):
+    """Sets the run's highlight color (None removes the highlight)."""
     rpr = run.find(qn("w:rPr"))
     if rpr is None:
+        if color is None:
+            return
         rpr = run.makeelement(qn("w:rPr"), {})
         run.insert(0, rpr)
     for old in rpr.findall(qn("w:highlight")):
         rpr.remove(old)
+    if color is None:
+        return
     hl = rpr.makeelement(qn("w:highlight"), {qn("w:val"): color})
     nxt = next((c for c in rpr if c.tag in _RPR_AFTER_HIGHLIGHT), None)  # keep the schema order
     if nxt is not None:
@@ -1726,17 +1816,33 @@ def _highlight_span(p_elm, start: int, end: int, color: str):
         r.getparent().remove(r)
 
 
-def highlight_phrase_dates(doc) -> tuple:
-    """Highlights the date after each configured phrase. Returns (found descriptions, phrases not found)."""
+def highlight_phrase_dates(doc, new_date=None) -> tuple:
+    """
+    The date after each configured phrase: highlighted (to be filled in later), or - when new_date is
+    given (the day the KPIs arrived by email) - replaced by it and un-highlighted.
+    Returns (found descriptions, phrases not found).
+    """
     cfg = config.FINAL_REPORT
     found, missing = [], []
     for phrase in cfg["highlight_phrases"]:
         rx = re.compile(rf"{_flex_regex(phrase)}\s*{_DATE_RX}")
         hits = 0
-        for p, _, text in list(_doc_paragraphs(doc)):
+        for p, t_nodes, text in list(_doc_paragraphs(doc)):
             for m in reversed(list(rx.finditer(text))):
-                _highlight_span(p, m.start(1), m.end(3), cfg["highlight_color"])
-                found.append(f"«{m.group(0)}»")
+                if new_date is None:
+                    _highlight_span(p, m.start(1), m.end(3), cfg["highlight_color"])
+                    found.append(f"«{m.group(0)}»")
+                else:
+                    old = text[m.start(1):m.end(3)]
+                    new = f"{new_date.day}/{new_date.month}/{new_date.year}"
+                    if any(c in AR_DIGITS for c in old):
+                        new = new.translate(_TO_ARABIC)
+                    _replace_chars(t_nodes, m.start(1), old, new)
+                    _highlight_span(p, m.start(1), m.start(1) + len(new), None)  # last year's highlight off
+                    for r in p.iter(qn("w:r")):  # runs emptied by the replacement keep no highlight either
+                        if not "".join(t.text or "" for t in r.findall(qn("w:t"))):
+                            _set_highlight(r, None)
+                    found.append(f"«{phrase} {old}» → «{new}»")
                 hits += 1
         if not hits:
             missing.append(phrase)
@@ -1805,22 +1911,22 @@ def check_period_vs_weekly(final_path: str, wk_start, wk_end) -> list:
         if abs((end - we).days) >= max_gap:
             gaps.append(f"end {abs((end - we).days)} days apart")
         if gaps:
-            warnings.append(f"PERIOD MISMATCH: final report «{text}» vs Weekly OSS data {weekly_txt} "
-                            f"({', '.join(gaps)})")
+            warnings.append(f"Final report period:  {text}\nWeekly OSS data:       {weekly_txt}\n"
+                            f"→ {', '.join(gaps).capitalize()}")
     return warnings
 
 
-def generate_final_report(src_path: str, output_path: str, target_idx=None) -> dict:
+def generate_final_report(src_path: str, output_path: str, target_idx=None, delivery=None) -> dict:
     """
     Copies last year's final report and: shifts the period years (+1), sets the report date to today,
-    highlights the two request dates, and increments the year ordinals in the text (or sets them to target_idx).
-    Saves to output_path.
+    fills the two request dates with the day the KPIs arrived by email (delivery info) or else highlights
+    them, and increments the year ordinals in the text (or sets them to target_idx). Saves to output_path.
     """
     cfg = config.FINAL_REPORT
     doc = Document(src_path)
     periods = shift_period_years(doc, cfg["year_shift"])
     report_date = set_report_date(doc)
-    highlighted, not_found = highlight_phrase_dates(doc)
+    highlighted, not_found = highlight_phrase_dates(doc, delivery["date"] if delivery else None)
     ordinals = apply_text_ordinals(find_text_ordinals(doc, target_idx=target_idx))
     _ensure_parent(output_path)
     doc.save(output_path)
@@ -1832,14 +1938,20 @@ def generate_final_report(src_path: str, output_path: str, target_idx=None) -> d
     warnings += [f"Phrase not found, nothing highlighted: «{p}»" for p in not_found]
     if not ordinals:
         warnings.append("No year ordinal (السنة الثانية ...) was changed inside the text")
+    if delivery is None and highlighted:
+        warnings.append("No email with this year's KPIs found - the request dates were left highlighted")
     return {"periods": periods, "report_date": report_date, "highlighted": highlighted, "ordinals": ordinals,
-            "warnings": warnings}
+            "warnings": warnings, "delivery": delivery}
 
 
 def describe_final_result(res: dict) -> str:
     lines = [f"• Years: {c}" for c in res["periods"]]
     lines += [f"• Report date (today): {c}" for c in res.get("report_date", [])]
-    lines += [f"• Highlighted: {c}" for c in res["highlighted"]]
+    if res.get("delivery"):
+        lines.append(f"• KPIs received (from the email thread): {describe_delivery(res['delivery'])}")
+        lines += [f"• Date filled in: {c}" for c in res["highlighted"]]
+    else:
+        lines += [f"• Highlighted: {c}" for c in res["highlighted"]]
     lines += [f"• Ordinal: {c}" for c in res["ordinals"]]
     lines += [f"⚠ {w}" for w in res["warnings"]]
     return "\n".join(lines)
@@ -1918,6 +2030,125 @@ def find_request_email(folder_name: str, mails: list):
         return None, 0.0, None, closest
     score, _, mail = pool[0]  # newest matching email
     return mail, score, note, closest
+
+
+# ---------- The date the KPIs for a year arrived (from the email thread) ----------
+_EN_ORDINAL_WORDS = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"]
+_EN_YEAR_RES = [
+    re.compile(r"\b(\d{1,2})\s*(?:st|nd|rd|th)\s*(?:year|yr)\b"),                 # 2nd year
+    re.compile(rf"\b({'|'.join(_EN_ORDINAL_WORDS)})\s+(?:year|yr)\b"),            # second year
+    re.compile(r"\b(?:year|yr)\s*(?:no\.?|number|#)?\s*(\d{1,2})\b(?!\s*[/\-]\d)"),  # year 2
+]
+
+
+def mail_year_indexes(text: str) -> set:
+    """Year indexes (0 = first year) mentioned in a line: '2nd year', 'second year', 'year 2', 'السنة الثانية'."""
+    t = text.lower()
+    found = set()
+    for rx in _EN_YEAR_RES:
+        for m in rx.finditer(t):
+            v = m.group(1)
+            n = _EN_ORDINAL_WORDS.index(v) + 1 if v in _EN_ORDINAL_WORDS else int(v)
+            if 1 <= n <= len(config.PREVIOUS_REPORT["ordinals"]):
+                found.add(n - 1)
+    hit = find_ordinal(text)
+    if hit:
+        found.add(hit[1])
+    return found
+
+
+def _has_word(text: str, words: list) -> bool:
+    return any(re.search(rf"(?<!\w){re.escape(w.lower())}", text) for w in words)
+
+
+def _phrase_key(text: str) -> str:
+    """Lower case, year ordinals -> '{year}', no punctuation: compares phrases whatever the year."""
+    t = text.lower()
+    for rx in _EN_YEAR_RES:
+        t = rx.sub(" {year} ", t)
+    t = re.sub(r"[^\w{}\s]", " ", t)
+    return " ".join(t.split())
+
+
+def classify_delivery_line(line: str):
+    """
+    Is this line 'here are the KPIs / DT for the Nth year'? Returns (year index, how) or None.
+    how = 'phrase' (close to a configured example phrase) or 'keywords' (attached + KPIs/DT + a year).
+    """
+    cfg = config.OUTLOOK.get("kpi_delivery", {})
+    low = line.lower()
+    years = mail_year_indexes(line)
+    if len(years) != 1:
+        return None  # no year, or several (ambiguous)
+    idx = next(iter(years))
+    key = _phrase_key(line)
+    for phrase in cfg.get("phrases", []):
+        if difflib.SequenceMatcher(None, key, _phrase_key(phrase)).ratio() >= cfg.get("phrase_fuzzy_cutoff", 0.8):
+            return idx, "phrase"
+    if _has_word(low, cfg.get("attach_words", [])) and _has_word(low, cfg.get("data_words", [])):
+        return idx, "keywords"
+    return None
+
+
+def _parse_sent(text: str):
+    if not text:
+        return None
+    t = re.sub(r"\s+", " ", text.replace("‏", "").replace("‎", "")).strip()
+    try:
+        ts = pd.to_datetime(t, errors="coerce")
+    except (ValueError, TypeError):
+        ts = None
+    return None if ts is None or pd.isna(ts) else ts.to_pydatetime()
+
+
+def find_kpi_delivery_dates(folder_name: str, mails: list):
+    """
+    Looks through every email whose subject matches the job folder (all quoted replies inside them too)
+    for the message that delivered the KPIs / DT of each year. Returns ({year idx: info}, notes) where
+    info = {date, sender, line, how, others: [other dates found for the same year]}. The latest date wins.
+    """
+    cfg = config.OUTLOOK
+    folder_core, _ = _match_core(folder_name)
+    hits, notes, seen = {}, [], set()
+    for m in mails:
+        if subject_similarity(folder_core, _match_core(m["subject"])[0]) < cfg["subject_fuzzy_cutoff"]:
+            continue
+        try:
+            body = m["item"].Body or ""
+        except Exception:
+            continue
+        for i, msg in enumerate(outlook_mail.split_thread(body)):
+            sent = m["received"] if i == 0 else _parse_sent(msg["sent_text"])
+            for line in msg["text"].splitlines():
+                line = line.strip()
+                res = classify_delivery_line(line) if line else None
+                if not res:
+                    continue
+                if sent is None:
+                    notes.append(f"Found «{line[:80]}» but could not read its date «{msg['sent_text']}»")
+                    continue
+                key = (res[0], sent.date(), line.lower())
+                if key in seen:  # the same message quoted again in a later email
+                    continue
+                seen.add(key)
+                hits.setdefault(res[0], []).append({"date": sent.date(), "sender": msg["sender"] or m["sender"],
+                                                    "line": line, "how": res[1]})
+    out = {}
+    for idx, found in hits.items():
+        found.sort(key=lambda h: (h["how"] == "phrase", h["date"]), reverse=True)  # exact phrases first, latest
+        best = dict(found[0])
+        best["others"] = sorted({h["date"] for h in found if h["date"] != best["date"]})
+        out[idx] = best
+    return out, list(dict.fromkeys(notes))
+
+
+def describe_delivery(info: dict) -> str:
+    d = info["date"]
+    how = "matched your example phrase" if info["how"] == "phrase" else "matched by keywords - please check"
+    text = (f"{d.day}/{d.month}/{d.year} - email from {info['sender']}: «{info['line'][:90]}» ({how})")
+    if info.get("others"):
+        text += " | other dates for the same year: " + ", ".join(f"{o.day}/{o.month}/{o.year}" for o in info["others"])
+    return text
 
 
 def _newest(paths: list):
@@ -2458,7 +2689,7 @@ def _kmz_output_name(src_kmz: str) -> str:
 
 
 def generate_year(job: str, year: dict, kpi_src, final_src, kmz_src, word_path: str,
-                  parent_root=None, progress=None) -> dict:
+                  parent_root=None, progress=None, deliveries=None) -> dict:
     """
     Makes one report year into 'Edited - السنة X': KPI report (from kpi_src + this year's Weekly/DT data),
     final report (from final_src), and - if kmz_src - the .txt + EDITED .kmz with this year's drive test.
@@ -2468,7 +2699,7 @@ def generate_year(job: str, year: dict, kpi_src, final_src, kmz_src, word_path: 
     say = progress or (lambda text: None)
     ordinal = config.PREVIOUS_REPORT["ordinals"][idx]
     res = {"idx": idx, "kpi": None, "final": None, "kmz": None, "txt": None, "png": None,
-           "problems": [], "notes": [], "warnings": [], "period_warnings": []}
+           "problems": [], "notes": [], "warnings": [], "period_warnings": [], "delivery": None}
     year_dir = output_dir(job, create=True, ordinal_idx=idx)
     dt_sheets = _sheet_choice(year["dt"], "DT_CONFIG")
 
@@ -2491,7 +2722,8 @@ def generate_year(job: str, year: dict, kpi_src, final_src, kmz_src, word_path: 
         out, note = next_report_path(final_src, target_idx=idx)
         if note:
             res["notes"].append(f"Final report: {note}")
-        fr = generate_final_report(final_src, out, target_idx=idx)
+        fr = generate_final_report(final_src, out, target_idx=idx, delivery=(deliveries or {}).get(idx))
+        res["delivery"] = fr["delivery"]
         res["warnings"] += [f"Final report: {w}" for w in fr["warnings"]]
         res["final"], problems, notes = secure_report_folder(out)
         res["problems"] += problems
@@ -2960,50 +3192,63 @@ class TelecomReportGUI:
 
         if not self._confirm_names(checks):
             return
+        deliveries, delivery_notes = ({}, []) if not plan["final"] else \
+            self._kpi_deliveries(os.path.basename(plan["folder"]))
 
         kpi, final, kmz = plan["kpi"], plan["final"], plan["kmz"]
-        results, lines, failed = [], [], False
+        results, sections, failed = [], [], False
         for y in plan["years"]:
             label = f"السنة {ordinals[y['idx']]}"
             try:
-                r = generate_year(plan["folder"], y, kpi, final, kmz, word_path, self.root, progress)
+                r = generate_year(plan["folder"], y, kpi, final, kmz, word_path, self.root, progress,
+                                  deliveries=deliveries)
             except PermissionError as e:
-                lines.append(f"✗ {label}: a file is open in Word / Google Earth - close it and try again.\n   {e}")
+                sections.append({"title": f"✗  {label}", "state": "fail", "items": [
+                    ("problem", "A file is open in Word / Google Earth - close it and try again."), ("note", str(e))]})
                 failed = True
                 break
             except Exception as e:
-                lines.append(f"✗ {label}: {e}")
+                sections.append({"title": f"✗  {label}", "state": "fail", "items": [("problem", str(e))]})
                 failed = True
                 break
             results.append(r)
-            lines.append(f"{'⛔' if r['problems'] else '✓'} {label} → {os.path.dirname(r['kpi'] or r['final'])}")
-            for p in (r["kpi"], r["final"], r["kmz"], r["txt"]):
-                if p:
-                    lines.append(f"      • {os.path.basename(p)}")
-            lines += [f"   ⛔ {p}" for p in r["problems"]]
-            lines += [f"   ⚠ {w}" for w in r["period_warnings"]]
-            lines += [f"   ⚠ {w}" for w in dict.fromkeys(r["warnings"])]
-            lines += [f"   ({n})" for n in r["notes"]]
+            items = [("file", os.path.basename(p)) for p in (r["kpi"], r["final"], r["kmz"], r["txt"]) if p]
+            items += [("problem", p) for p in r["problems"]]
+            if r.get("delivery"):
+                items.append(("mail", f"KPIs received {describe_delivery(r['delivery'])} - filled in the final report"))
+            if r["period_warnings"]:
+                items.append(("warn", "The final report period does not match the Weekly data "
+                                      "(see the Period Mismatch window)"))
+            items += [("warn", w) for w in dict.fromkeys(r["warnings"])]
+            items += [("note", n) for n in r["notes"]]
             if r["problems"]:
-                lines.append("   Stopped: the next year would be built on this one.")
+                items.append(("problem", "Stopped: the next year would be built on this one."))
                 failed = True
+            state = "fail" if r["problems"] else "warn" if r["period_warnings"] else "ok"
+            out_dir = os.path.dirname(r["kpi"] or r["final"])
+            sections.append({"title": f"{'⛔' if r['problems'] else '✓'}  {label}", "state": state,
+                             "subtitle": f"📁 {os.path.basename(out_dir)}",
+                             "items": items})
+            if r["problems"]:
                 break
             kpi, final, kmz = r["kpi"] or kpi, r["final"] or final, r["kmz"] or kmz
 
+        footer = [("mail", n) for n in delivery_notes]
         self.capture_queue = [{"idx": r["idx"], "kmz": r["kmz"], "png": r["png"]} for r in results
                               if r["kmz"] and not r["problems"]]
         if self.capture_queue:
-            lines.append(f"\nNext: {len(self.capture_queue)} screenshot(s). Google Earth opens the "
-                         f"السنة {ordinals[self.capture_queue[0]['idx']]} map now - check it and press ② in Step 4.")
-        summary = "\n".join(lines)
+            footer.append(("next", f"{len(self.capture_queue)} screenshot(s): Google Earth opens the "
+                                   f"السنة {ordinals[self.capture_queue[0]['idx']]} map now - check it and press ② in Step 4."))
         self.status_label.config(text="Multi-year generation " + ("stopped - see the message." if failed else "done."),
                                  fg="red" if failed else "green")
-        period_issue = any(r["period_warnings"] for r in results)
+        period_issue = self._show_period_warnings(
+            [(f"السنة {ordinals[r['idx']]}", w) for r in results for w in r["period_warnings"]])
         if period_issue and not failed:
             self.status_label.config(text="Multi-year generation done - but a PERIOD does not match the Weekly "
-                                          "data, see the message.", fg="#B25900")
-        (messagebox.showerror if failed else messagebox.showwarning if period_issue else messagebox.showinfo)(
-            "Multi-Year Reports", summary)
+                                          "data (see the Period Mismatch window).", fg="#B25900")
+        intro = ("Generation stopped - see the red block below." if failed
+                 else f"{len(results)} report year(s) generated in:  {plan['folder']}")
+        show_results_window(self.root, "Multi-Year Reports", sections, footer, intro)
         if self.capture_queue:
             self._open_next_capture()
 
@@ -3208,13 +3453,29 @@ class TelecomReportGUI:
                                for idx, _, found, _ in years if any(found.values())]
             else:
                 attachments = [p for p in files.values() if p]
-            outlook_mail.open_reply_all(mail["item"], attachments, body_text)
+            domains = config.OUTLOOK.get("allowed_reply_domains") or ["tra.gov.eg"]  # never send outside
+            opened = outlook_mail.open_reply_all(mail["item"], attachments, body_text, allowed_domains=domains)
+            domain_txt = " / ".join("@" + d.lstrip("@") for d in domains)
 
             lines = [f"✓ Reply-All opened for: \"{mail['subject'].strip()}\"",
                      f"   from {mail['sender']} on {mail['received']:%d/%m/%Y %H:%M}  (match {score:.0%})",
-                     f"   Attached {len(attachments)} file(s):"]
+                     f"   Recipients ({domain_txt} only):"]
+            lines += [f"      • {k}" for k in opened["kept"]] or ["      (none)"]
+            lines.append(f"   Attached {len(attachments)} file(s):")
             lines += [f"      • {os.path.basename(p)}" for p in attachments]
             warn = ([match_note] if match_note else []) + notes + ([f"Missing: {', '.join(missing)}"] if missing else [])
+            if opened["removed"]:
+                warn.append(f"Removed {len(opened['removed'])} recipient(s) outside {domain_txt}: "
+                            + ", ".join(opened["removed"]))
+            if not opened["kept"]:
+                warn.append(f"No {domain_txt} recipient is left - add the recipients yourself before sending")
+            if opened["removed"] or not opened["kept"]:
+                messagebox.showwarning(
+                    "Recipients Checked",
+                    (f"Removed from the reply (not {domain_txt}):\n" + "\n".join(f"   ✗ {r}" for r in opened["removed"])
+                     + "\n\n" if opened["removed"] else "")
+                    + (f"Kept:\n" + "\n".join(f"   ✓ {k}" for k in opened["kept"]) if opened["kept"]
+                       else f"No {domain_txt} recipient is left - add the recipients yourself before sending."))
             lines += [f"⚠ {w}" for w in warn]
             lines.append("→ Review the email in Outlook and press Send.")
             self.mail_label.config(fg="#B25900" if warn else "green", text="\n".join(lines))
@@ -3333,20 +3594,58 @@ class TelecomReportGUI:
         self.final_report_label.config(fg="#B25900" if note else "green", text=msg)
         self.final_only_btn.config(state="normal")
 
+    def _show_period_warnings(self, items: list) -> bool:
+        """Own small window for final-report periods that do not match the Weekly data. items: [(label, text)]."""
+        if not items:
+            return False
+        gap = config.FINAL_REPORT.get("period_max_gap_days", 7)
+        blocks = "\n\n".join(f"{label}\n{text}" for label, text in items)
+        messagebox.showwarning(
+            "Period Mismatch",
+            f"The final report (نهائي) period does not match the Weekly OSS data ({gap}+ days apart):\n\n"
+            f"{blocks}\n\nThe reports were still generated. Check the Weekly file (missing weeks?) "
+            f"or the period written in the final report.")
+        return True
+
+    def _kpi_deliveries(self, folder_name: str):
+        """{year idx: info} of the emails that delivered each year's KPIs ({} + a note if Outlook fails)."""
+        self.status_label.config(text="Reading the email thread for the date the KPIs arrived...", fg="#0F5C7E")
+        self.root.update_idletasks()
+        try:
+            ol_folder = outlook_mail.get_inbox_subfolder(config.OUTLOOK["inbox_subfolder"])
+            mails = outlook_mail.list_mails(ol_folder, config.OUTLOOK["max_emails_scanned"])
+            return find_kpi_delivery_dates(folder_name, mails)
+        except Exception as e:
+            return {}, [f"Could not read Outlook for the KPI email date ({e}) - the request dates were left highlighted"]
+
     def _run_final_report(self) -> str:
         """Generates the EDITED final report. Returns a summary for the completion message ('' if none)."""
         fr = self.final_report
+        self.period_warnings = []  # shown in their own window by the caller
         if not fr or not os.path.isfile(fr["path"]):
             return ""
         try:
-            res = generate_final_report(fr["path"], fr["output_path"], self._target_idx())
+            hit = find_ordinal(os.path.basename(fr["output_path"]))
+            out_idx = hit[1] if hit else report_ordinal(fr["path"])[0]
+            if not hit and out_idx is not None:
+                out_idx += 1  # name without a year: last year's (text) ordinal + 1
+            if self._target_idx() is not None:
+                out_idx = self._target_idx()
+            job_folder = os.path.dirname(os.path.abspath(self.weekly_var.get().strip() or fr["path"]))
+            deliveries, delivery_notes = self._kpi_deliveries(os.path.basename(job_folder))
+            res = generate_final_report(fr["path"], fr["output_path"], self._target_idx(),
+                                        delivery=deliveries.get(out_idx) if out_idx is not None else None)
+            res["warnings"] += delivery_notes
             saved, problems, notes = secure_report_folder(fr["output_path"])
             fr["saved_path"] = saved
             weekly = self.weekly_var.get().strip()
             period_text = ""
             if weekly and os.path.isfile(weekly):
                 wk = excel_details(weekly)
-                period_text = "".join(f"\n⚠ {w}" for w in check_period_vs_weekly(saved, wk["start"], wk["date"]))
+                self.period_warnings = [(os.path.basename(saved), w)
+                                        for w in check_period_vs_weekly(saved, wk["start"], wk["date"])]
+                if self.period_warnings:
+                    period_text = "\n⚠ The period does not match the Weekly data (see the Period Mismatch window)"
             text = (f"Final report (نهائى) saved to:\n{saved}{period_text}\n{describe_final_result(res)}\n"
                     f"{describe_ordinal_check(problems, notes)}")
             return ("⛔ " if problems else "") + text
@@ -3364,13 +3663,12 @@ class TelecomReportGUI:
             return
         summary = self._run_final_report()
         ok = not summary.startswith(("✗", "⛔"))
-        period_issue = "PERIOD MISMATCH" in summary
+        period_issue = self._show_period_warnings(self.period_warnings)
         self.status_label.config(text="Final report failed / year check failed." if not ok else
                                  "Final report generated - but the PERIOD does not match the Weekly data." if period_issue
                                  else "Final report generated.",
                                  fg="red" if not ok else "#B25900" if period_issue else "green")
-        (messagebox.showerror if not ok else messagebox.showwarning if period_issue else messagebox.showinfo)(
-            "Final Report (نهائى)", summary)
+        (messagebox.showinfo if ok else messagebox.showerror)("Final Report (نهائى)", summary)
 
     def try_find_previous_report(self, weekly_path: str):
         """Searches the Weekly file's folder for last year's 'مؤشرات الجودة' report containing the anchor phrase."""
@@ -3537,6 +3835,7 @@ class TelecomReportGUI:
         # Final committee report (independent of the Excel data) - generated first, reported at the end
         fr = self.final_report if (self.final_report and os.path.isfile(self.final_report["path"])) else None
         final_note = ""
+        self.period_warnings = []
         if fr:
             fr.pop("saved_path", None)
         if fr and (not os.path.exists(fr["output_path"]) or messagebox.askyesno(
@@ -3589,6 +3888,7 @@ class TelecomReportGUI:
 
             unique_warnings = list(dict.fromkeys(warnings_list))
             warn_on_fallback = getattr(config, "COLUMN_MATCHING", {}).get("warn_on_fallback", True)
+            period_issue = self._show_period_warnings(self.period_warnings if fr else [])
 
             if unique_warnings and warn_on_fallback:
                 self.status_label.config(text="Completed with column fallback notices.", fg="#B25900")
@@ -3599,11 +3899,10 @@ class TelecomReportGUI:
                     f"Fallback column matching was used for {len(unique_warnings)} field(s):\n\n{warn_details}"
                     f"{year_note}"
                 )
-            elif "PERIOD MISMATCH" in final_note:
+            elif period_issue:
                 self.status_label.config(text="Generated - but the final report PERIOD does not match the Weekly data.",
                                          fg="#B25900")
-                messagebox.showwarning("Report Complete (Period Mismatch)",
-                                       f"Report generated and saved to:\n\n{output_path}{year_note}")
+                messagebox.showinfo("Report Complete", f"Report generated and saved to:\n\n{output_path}{year_note}")
             else:
                 self.status_label.config(text="Success! Report generated.", fg="green")
                 messagebox.showinfo("Report Complete", f"Report successfully generated and saved to:\n\n{output_path}{year_note}")

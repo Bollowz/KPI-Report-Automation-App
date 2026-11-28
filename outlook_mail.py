@@ -66,6 +66,44 @@ def list_mails(folder, limit: int = 500) -> list:
     return out
 
 
+# Header lines Outlook writes above every quoted message (English + Arabic Outlook)
+_FROM_RE = re.compile(r"^\s*(?:From|من)\s*:\s*(.*)$", re.IGNORECASE)
+_SENT_RE = re.compile(r"^\s*(?:Sent|Date|تاريخ الإرسال|أرسلت|ارسلت|التاريخ)\s*:\s*(.*)$", re.IGNORECASE)
+
+
+def split_thread(body: str) -> list:
+    """
+    Splits an email body (with its quoted replies / forwards) into separate messages:
+    [{sender, sent_text, text}]. The first one is the email itself (sender / sent_text = '').
+    A quoted message starts at a 'From:' line followed within 3 lines by a 'Sent:' / 'Date:' line.
+    """
+    lines = (body or "").replace("\r\n", "\n").split("\n")
+    messages, current = [], {"sender": "", "sent_text": "", "lines": []}
+    i = 0
+    while i < len(lines):
+        m_from = _FROM_RE.match(lines[i])
+        sent = None
+        if m_from:
+            for j in range(i + 1, min(i + 4, len(lines))):
+                m_sent = _SENT_RE.match(lines[j])
+                if m_sent:
+                    sent = (j, m_sent.group(1).strip())
+                    break
+        if m_from and sent:
+            messages.append(current)
+            current = {"sender": m_from.group(1).strip(), "sent_text": sent[1], "lines": []}
+            i = sent[0] + 1
+            # skip the rest of the header block (To:, Cc:, Subject:)
+            while i < len(lines) and re.match(r"^\s*(?:To|Cc|Subject|إلى|نسخة|الموضوع)\s*:", lines[i], re.IGNORECASE):
+                i += 1
+            continue
+        current["lines"].append(lines[i])
+        i += 1
+    messages.append(current)
+    return [{"sender": m["sender"], "sent_text": m["sent_text"], "text": "\n".join(m["lines"]).strip()}
+            for m in messages]
+
+
 OL_BY_VALUE = 1  # a normal file attachment (not an embedded email / OLE object / link)
 PR_ATTACHMENT_HIDDEN = "http://schemas.microsoft.com/mapi/proptag/0x7FFE000B"
 _SIGNATURE_IMAGE = re.compile(r"^image\d+\.(png|jpe?g|gif|bmp|emz|wmz)$", re.IGNORECASE)
@@ -91,9 +129,61 @@ def real_attachments(mail_item) -> list:
     return out
 
 
-def open_reply_all(mail_item, attachments: list, body_text: str):
-    """Opens a Reply-All window with the files attached and the text above the quoted email (and signature)."""
+PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001E"
+_RECIPIENT_TYPES = {1: "To", 2: "CC", 3: "BCC"}
+
+
+def recipient_smtp(rec) -> str:
+    """The recipient's real e-mail address (Exchange users have an internal '/o=...' address instead)."""
+    addr = (getattr(rec, "Address", "") or "").strip()
+    if "@" in addr:
+        return addr
+    try:
+        user = rec.AddressEntry.GetExchangeUser()
+        if user is not None and user.PrimarySmtpAddress:
+            return user.PrimarySmtpAddress.strip()
+    except Exception:
+        pass
+    try:
+        user = rec.AddressEntry.GetExchangeDistributionList()
+        if user is not None and user.PrimarySmtpAddress:
+            return user.PrimarySmtpAddress.strip()
+    except Exception:
+        pass
+    try:
+        return (rec.PropertyAccessor.GetProperty(PR_SMTP_ADDRESS) or "").strip()
+    except Exception:
+        return ""
+
+
+def restrict_recipients(mail, allowed_domains: list):
+    """
+    Removes every To / CC / BCC recipient whose address is not '@<allowed domain>' (also when the address
+    cannot be read - safe side). Returns (kept, removed): lists of 'To: Name <address>'.
+    """
+    allowed = [d.lower().lstrip("@") for d in allowed_domains]
+    kept, removed = [], []
+    for i in range(mail.Recipients.Count, 0, -1):  # backwards: removing shifts the indexes
+        rec = mail.Recipients.Item(i)
+        addr = recipient_smtp(rec)
+        label = f"{_RECIPIENT_TYPES.get(rec.Type, '?')}: {rec.Name} <{addr or 'address unknown'}>"
+        domain = addr.lower().rsplit("@", 1)[-1] if "@" in addr else ""
+        if domain in allowed:
+            kept.insert(0, label)
+        else:
+            mail.Recipients.Remove(i)
+            removed.insert(0, label)
+    return kept, removed
+
+
+def open_reply_all(mail_item, attachments: list, body_text: str, allowed_domains=None) -> dict:
+    """
+    Opens a Reply-All window with the files attached and the text above the quoted email (and signature).
+    allowed_domains: recipients outside these domains are removed BEFORE the window opens.
+    Returns {reply, kept, removed}.
+    """
     reply = mail_item.ReplyAll()
+    kept, removed = restrict_recipients(reply, allowed_domains) if allowed_domains else ([], [])
     for path in attachments:
         reply.Attachments.Add(os.path.abspath(path))
     reply.Display(False)  # shows the window and inserts the user's signature
@@ -106,8 +196,11 @@ def open_reply_all(mail_item, attachments: list, body_text: str):
             reply.HTMLBody = body[:m.end()] + block + body[m.end():] if m else block + body
         else:
             reply.Body = body_text + "\r\n\r\n" + reply.Body
+    if allowed_domains:  # check again after the window opened (nothing may have been added meanwhile)
+        kept, removed_late = restrict_recipients(reply, allowed_domains)
+        removed += removed_late
     try:
         reply.GetInspector.Activate()  # bring the reply window to the front
     except Exception:
         pass
-    return reply
+    return {"reply": reply, "kept": kept, "removed": removed}

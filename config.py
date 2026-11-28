@@ -177,8 +177,23 @@ OUTLOOK = {
     # Optional: only consider emails whose sender name/address contains this text ("" = anyone)
     "sender_filter": "Amr",
     "max_emails_scanned": 500,
+    # Reply-All: To / CC / BCC addresses outside these domains are ALWAYS removed (e.g. the contractor's people)
+    "allowed_reply_domains": ["tra.gov.eg"],
     # Second deliverable .docx: its name must contain this word (plus _EDITED)
     "final_report_keyword": "نهائى",
+    # The email (or quoted reply) that delivered a year's KPIs: its 'Sent' date fills the two request dates of
+    # the final report (FINAL_REPORT highlight_phrases). Not found -> the dates stay highlighted.
+    "kpi_delivery": {
+        # Example phrases (the year can be any: 2nd / 3rd / second / year 2 ...), fuzzy compared
+        "phrases": [
+            "Kindly find the attached DT & KPIs for the 2nd year of opex.",
+            "Kindly find the attached KPIs & DT for the 3rd year of Opex"
+        ],
+        "phrase_fuzzy_cutoff": 0.8,
+        # Any other line counts too if it has one of each list below AND exactly one year (2nd year, السنة الثانية ...)
+        "attach_words": ["attached", "attachment", "enclosed", "مرفق", "مرفقة", "مرفقا"],
+        "data_words": ["kpi", "kpis", "dt", "drive test", "مؤشرات", "قياسات"]
+    },
     # Text placed above the quoted email. Placeholders: {folder_name}, {subject}
     "reply_body": "Dear all,\n\nPlease find attached the KPI report for {folder_name}.\n\nBest regards,"
 }
