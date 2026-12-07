@@ -1,16 +1,24 @@
 {
   "sheets": {
-    "DT_CONFIG": {
+    "DT_CONFIG_2G_3G": {
       "rx_2g": [
         "2G - received level"
       ],
       "rx_3g": [
         "3G - received level"
       ]
+    },
+    "DT_CONFIG_2G_4G": {
+      "setup_time": [
+        "CST"
+      ],
+      "polqa": [
+        "PolQa Auto Call Setup time"
+      ]
     }
   },
   "columns": {
-    "DT_CONFIG": {
+    "DT_CONFIG_2G_3G": {
       "setup_val": [
         "Average session setup time (Sec)",
         "Attach_Setup_Time_sec"
