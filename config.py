@@ -182,7 +182,8 @@ DT_CONFIG_2G_3G = {
     },
     "thresholds": {
         "rx_min_dbm": -90.0,
-        "polqa_min_mos": 2.8
+        "polqa_min_mos": 2.8,
+        "red_flag_pct": 10.0          # 🚩 when call drops or call failures (blocks) are above this %
     },
     "placeholders": {
         "{{DT_ATTEMPTS}}": "attempts",
@@ -247,6 +248,7 @@ DT_CONFIG_2G_4G = {
         "ul_val":    ["HTTP_Upload_Average_Throughput", "HTTP Upload Throughput"]
     },
     "thresholds": {
+        "red_flag_pct": 10.0,         # 🚩 when call drops or call failures (blocks) are above this %
         "rx_min_dbm": -90.0,          # samples below this are 'bad'
         "polqa_min_mos": 1.6,         # % of samples below this
         "setup_max_sec": 15.0,        # % of call setups longer than this
@@ -256,6 +258,16 @@ DT_CONFIG_2G_4G = {
         "percentile_method": "inclusive",
         "kbps_per_mbps": 1024         # throughput columns are in kbps
     },
+    # The template's results table: a 🚩 RED FLAG for every requirement that is not met
+    "rfp_checks": [
+        {"label": "1. Average 2G signal strength not less than -90 dBm", "value": "avg_2g", "op": ">=", "limit": -90.0, "unit": " dBm"},
+        {"label": "2. Call Setup Access rate not less than 98%", "value": "setup_success_pct", "op": ">=", "limit": 98.0, "unit": "%"},
+        {"label": "3. Call drop rate not greater than 2%", "value": "drops_pct", "op": "<=", "limit": 2.0, "unit": "%"},
+        {"label": "4. Voice samples below 1.6 MOS not greater than 3%", "value": "bad_polqa_pct", "op": "<=", "limit": 3.0, "unit": "%"},
+        {"label": "5. Calls with setup time over 15 s less than 2%", "value": "slow_setup_pct", "op": "<", "limit": 2.0, "unit": "%"},
+        {"label": "6. HTTP DL 10th percentile throughput not less than 7 Mbps", "value": "dl_p10", "op": ">=", "limit": 7.0, "unit": " Mbps"},
+        {"label": "7. HTTP UL 10th percentile throughput not less than 2 Mbps", "value": "ul_p10", "op": ">=", "limit": 2.0, "unit": " Mbps"},
+    ],
     "placeholders": {
         "{{DT_ATTEMPTS}}": "attempts",
         "{{DT_BLOCKS}}": "blocks",
@@ -289,6 +301,9 @@ PREVIOUS_REPORT = {
     # It may go on with ', 2G & 4G short & long calls.' (anchor_tail; a 3G there becomes 4G in 2G-4G reports)
     "anchor_phrase": "short and long calls measurements that are intended to assess Call Drop Rate and Call Block Rate.",
     "anchor_tail": "2G & 4G short & long calls",
+    # A table with one of these words right BEFORE the phrase (only empty lines between) is last year's
+    # results table too (first-year reports): it is deleted as well
+    "remove_tables_before_anchor": ["Call Attempts"],
     # Year ordinals in file names, in order. The output name bumps to the next one.
     "ordinals": [
         "الأولى", "الثانية", "الثالثة", "الرابعة", "الخامسة",
@@ -385,8 +400,8 @@ FINAL_REPORT = {
     "highlight_phrases": ["طلب اللجنة بتاريخ", "الواردة من الشركة بتاريخ"],
     "highlight_color": "yellow",
     # WHO MADE THE DRIVE TEST (مرفق-2). The sentence is 'نتائج القياس الميداني <who> بتاريخ D/M/Y (مرفق-2)'.
-    # DT from the company -> the 'by_us' wording is replaced by 'by_company' (its date after 'date_phrase' = the
-    # drive test day from the DT file). DT from us -> nothing is changed, you are asked to check it.
+    # DT from the company -> the 'by_us' wording is replaced by 'by_company' (its date after 'طلب اللجنة بتاريخ' =
+    # the day the company sent its reports, from the KPI email). DT from us -> nothing is changed, you are asked to check it.
     "drive_test": {
         "heading": "نتائج القياس الميداني",
         "by_us": "الذي قام به الجهاز",
@@ -394,9 +409,6 @@ FINAL_REPORT = {
                        "والوارد من الشركة بناءاً على طلب اللجنة بتاريخ"),
         # Enough to see that a report already has the company wording (spelling of the rest may vary)
         "by_company_marker": "الذي قامت به الشركة",
-        # Its date = the drive test day read from the DT file (the most common date in it); the KPI email day
-        # goes only after the other highlight_phrases
-        "date_phrase": "طلب اللجنة بتاريخ",
         # Sheet names / column headers found ONLY in OUR OWN drive test files (case-insensitive, part of the name).
         # Empty for now: every recognized DT file is treated as the company's.
         "ours_markers": [],

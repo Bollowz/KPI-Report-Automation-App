@@ -717,6 +717,7 @@ def extract_dt_metrics_2g3g(dt_path: str, selected_sheets: dict, warnings_list: 
     drops = max(0, established - ended)
     blocks_pct = (blocks / attempts * 100.0) if attempts > 0 else 0.0
     drops_pct = (drops / established * 100.0) if established > 0 else 0.0
+    warnings_list += call_red_flags(file_label, attempts, blocks, drops, established)
 
     # --- B. 2G Idle - received level ---
     s_rx2 = selected_sheets["rx_2g"]
@@ -824,12 +825,16 @@ def dt_date_notices(dt_path: str) -> list:
             f"Is a sheet from another drive? Please check"]
 
 
-def _find_col(df: pd.DataFrame, aliases: list):
-    """A column by its known names (exact, then close) without asking - None if the sheet does not have it."""
-    cols = [str(c) for c in df.columns]
+def _find_col(df: pd.DataFrame, aliases: list, exact: bool = False, exclude=()):
+    """
+    A column by its known names (exact, then close unless exact=True) without asking - None if the sheet does
+    not have it. Columns in `exclude` are never returned.
+    """
+    pos = [i for i, c in enumerate(df.columns) if c not in exclude]
+    cols = [str(df.columns[i]) for i in pos]
     cutoff = getattr(config, "COLUMN_MATCHING", {}).get("similarity_cutoff", 0.65)
-    hit = _match_exact(aliases, cols) or _match_fuzzy(aliases, cols, cutoff)
-    return df.columns[hit[0]] if hit else None
+    hit = _match_exact(aliases, cols) or (None if exact else _match_fuzzy(aliases, cols, cutoff))
+    return df.columns[pos[hit[0]]] if hit else None
 
 
 def same_call_groups(df: pd.DataFrame, seconds: float):
@@ -888,6 +893,35 @@ def find_dt_sheet(xls, key: str, selected, col_key: str, drive_day, file_label: 
                              f"({_d(drive_day)}) - please check")
         return sheet
     return selected if selected in xls.sheet_names else xls.sheet_names[0]  # resolve_columns asks the user
+
+
+RED_FLAG = "🚩🚩 RED FLAG"
+
+
+def call_red_flags(file_label: str, attempts: int, blocks: int, drops: int, drop_base: int) -> list:
+    """Big warnings when the call drop rate or call failure (block) rate is above the red_flag_pct threshold."""
+    limit = config.DT_CONFIG["thresholds"].get("red_flag_pct", 10.0)
+    flags = []
+    for what, n, base in (("Call DROPS", drops, drop_base), ("Call FAILURES (blocks)", blocks, attempts)):
+        if base and n / base * 100.0 > limit:
+            flags.append(f"{RED_FLAG}: {what} {n / base * 100.0:.1f}% ({n} of {base}) - more than {limit:g}% "
+                         f"[{file_label}]")
+    return flags
+
+
+def rfp_red_flags(file_label: str, numbers: dict, checks: list) -> list:
+    """Big warnings for every RFP requirement of the results table that is not met (or could not be measured)."""
+    flags = []
+    for c in checks:
+        v = numbers.get(c["value"])
+        if v is None:
+            flags.append(f"{RED_FLAG}: {c['label']} - could not be measured (no data) [{file_label}]")
+            continue
+        ok = {">=": v >= c["limit"], "<=": v <= c["limit"], "<": v < c["limit"], ">": v > c["limit"]}[c["op"]]
+        if not ok:
+            flags.append(f"{RED_FLAG}: {c['label']} - result is {v:.2f}{c.get('unit', '')} (RFP: {c['op']} "
+                         f"{c['limit']:g}{c.get('unit', '')}) [{file_label}]")
+    return flags
 
 
 def count_call_events(df: pd.DataFrame, cols: dict) -> dict:
@@ -975,8 +1009,11 @@ def extract_dt_metrics_2g4g(dt_path: str, selected_sheets: dict, warnings_list: 
     df_cbr = pd.read_excel(xls, sheet_name=cbr)
     cbr_map = resolve_columns(df_cbr, {"attempt": cols["attempt"]}, cbr, file_label, warnings_list, parent_root,
                               "DT_CONFIG")
-    for k in ("setup", "end", "drop"):  # optional: count_call_events says what it could not tell
-        col = _find_col(df_cbr, config_alias_list("DT_CONFIG", k)) if k in cols else None
+    # Optional event columns: count_call_events says what it could not tell. Known names only - 'Call Drop'
+    # is close to 'Call End', a guessed match would count every ended call as a drop.
+    for k in ("setup", "end", "drop"):
+        col = _find_col(df_cbr, config_alias_list("DT_CONFIG", k), exact=True,
+                        exclude=set(cbr_map.values())) if k in cols else None
         if col is not None:
             cbr_map[k] = col
     calls = count_call_events(df_cbr, cbr_map)
@@ -985,6 +1022,7 @@ def extract_dt_metrics_2g4g(dt_path: str, selected_sheets: dict, warnings_list: 
         warnings_list.append(f"[{file_label} | {cbr}] the last call was set up but the file ends before its "
                              f"'Call End' - not counted as a drop")
     attempts, setups, drops = calls["attempts"], calls["setups"], calls["drops"]
+    warnings_list += call_red_flags(file_label, attempts, max(0, attempts - setups), drops, setups)
 
     # --- POLQA, call setup time, HTTP throughput ---
     polqa = series("polqa", "polqa_val")
@@ -1002,9 +1040,19 @@ def extract_dt_metrics_2g4g(dt_path: str, selected_sheets: dict, warnings_list: 
 
     def p10(key, col_key):
         v = series(key, col_key)
-        return float(np.percentile(v, thresh["percentile"], method=method)) / thresh["kbps_per_mbps"] if len(v) else 0.0
+        return float(np.percentile(v, thresh["percentile"], method=method)) / thresh["kbps_per_mbps"] if len(v) else None
 
     pct = lambda part, whole: (part / whole * 100.0) if whole else 0.0
+    numbers = {  # the results table of the template, checked against the RFP limits (rfp_checks)
+        "avg_2g": float(rx.mean()) if total_2g else None,
+        "setup_success_pct": pct(setups, attempts) if attempts else None,
+        "drops_pct": pct(drops, setups) if setups else None,
+        "bad_polqa_pct": pct(int((polqa < thresh["polqa_min_mos"]).sum()), len(polqa)) if len(polqa) else None,
+        "slow_setup_pct": pct(int((setup > thresh["setup_max_sec"]).sum()), len(setup)) if len(setup) else None,
+        "dl_p10": p10("http_dl", "dl_val"),
+        "ul_p10": p10("http_ul", "ul_val"),
+    }
+    warnings_list += rfp_red_flags(file_label, numbers, cfg.get("rfp_checks", []))
     values = {
         "attempts": f"{attempts}",
         "blocks": f"{max(0, attempts - setups)}",
@@ -1017,8 +1065,8 @@ def extract_dt_metrics_2g4g(dt_path: str, selected_sheets: dict, warnings_list: 
         "good_2g": f"{total_2g - bad_2g}",
         "bad_polqa_pct": f"{pct(int((polqa < thresh['polqa_min_mos']).sum()), len(polqa)):.2f}",
         "slow_setup_pct": f"{pct(int((setup > thresh['setup_max_sec']).sum()), len(setup)):.2f}",
-        "dl_p10": f"{p10('http_dl', 'dl_val'):.2f}",
-        "ul_p10": f"{p10('http_ul', 'ul_val'):.2f}",
+        "dl_p10": f"{numbers['dl_p10'] or 0.0:.2f}",
+        "ul_p10": f"{numbers['ul_p10'] or 0.0:.2f}",
     }
     selected_sheets.update({k: v for k, v in used.items() if k in selected_sheets})  # show the sheets really used
     return {tag: values[key] for tag, key in cfg["placeholders"].items()}
@@ -2400,6 +2448,29 @@ def _renumber_drawing_ids(doc):
         docpr.set("id", str(i))
 
 
+def remove_tables_before_anchor(p_elm) -> list:
+    """
+    Last year's results table right BEFORE the anchor phrase (first-year reports: 'Call Attempts' table, then
+    the phrase) - only empty paragraphs between. The template brings the new one. Returns the changes.
+    """
+    words = [w.lower() for w in config.PREVIOUS_REPORT.get("remove_tables_before_anchor", [])]
+    changes = []
+    el = p_elm.getprevious()
+    while el is not None and words:
+        text = "".join(t.text or "" for t in el.iter(qn("w:t")))
+        prev = el.getprevious()
+        if el.tag == qn("w:p") and not text.strip() and not list(el.iter(qn("w:drawing"))):
+            el = prev
+            continue
+        if el.tag == qn("w:tbl") and any(w in text.lower() for w in words):
+            el.getparent().remove(el)
+            changes.append(f"Removed last year's table before the anchor phrase: «{' '.join(text.split())[:60]}»")
+            el = prev
+            continue
+        break
+    return changes
+
+
 def merge_into_previous_report(prev_path: str, output_path: str, filled_template, warnings_list: list,
                                target_idx=None) -> list:
     """
@@ -2413,6 +2484,7 @@ def merge_into_previous_report(prev_path: str, output_path: str, filled_template
     if not anchor:
         raise ReportAutomationError(f"Anchor phrase no longer found in:\n{prev_path}")
     p_elm, end_offset = anchor
+    removed = remove_tables_before_anchor(p_elm)
 
     # 1. Delete everything after the phrase (keep the final section properties = page setup)
     _trim_paragraph_after(p_elm, end_offset)
@@ -2426,6 +2498,7 @@ def merge_into_previous_report(prev_path: str, output_path: str, filled_template
     #    2G-4G reports: '3G' -> '4G' in it
     text_changes = apply_text_ordinals(find_text_ordinals(doc, target_idx=target_idx))
     text_changes += replace_template_words(doc)
+    text_changes += removed
 
     # 3. Insert the filled template's content right after the phrase
     src_children = [el for el in filled_template.element.body.iterchildren() if el.tag != qn("w:sectPr")]
@@ -2548,14 +2621,46 @@ def _shift_year(year_text: str, shift: int) -> str:
     return new.translate(_TO_ARABIC) if any(c in AR_DIGITS for c in year_text) else new
 
 
-def _replace_chars(t_nodes, start: int, old: str, new: str):
-    """Changes only the characters that differ, so each digit keeps its own run (font, RTL, numerals)."""
-    if len(old) == len(new):
-        for i, (o, n) in enumerate(zip(old, new)):
-            if o != n:
-                _replace_span(t_nodes, start + i, start + i + 1, n)
+_RPR_AFTER_RTL = {qn(f"w:{t}") for t in ("cs", "em", "lang", "eastAsianLayout", "specVanish", "oMath")}
+
+
+def _set_rtl(run):
+    """Marks a run right-to-left (Word then shows its digits as Arabic numerals, like the report's other dates)."""
+    rpr = run.find(qn("w:rPr"))
+    if rpr is None:
+        rpr = run.makeelement(qn("w:rPr"), {})
+        run.insert(0, rpr)
+    if rpr.find(qn("w:rtl")) is not None:
+        return
+    rtl = rpr.makeelement(qn("w:rtl"), {})
+    nxt = next((c for c in rpr if c.tag in _RPR_AFTER_RTL), None)  # keep the schema order
+    if nxt is not None:
+        nxt.addprevious(rtl)
     else:
-        _replace_span(t_nodes, start, start + len(old), new)
+        rpr.append(rtl)
+
+
+def _write_rtl(t_nodes, start: int, end: int, new_text: str):
+    """
+    Replaces [start, end) with new_text in ONE run, marked right-to-left. A date split over runs with mixed
+    directions (some digits shown Arabic, some English, out of order) becomes a single clean Arabic date.
+    """
+    pos, first = 0, None
+    for t in t_nodes:
+        s, e = pos, pos + len(t.text or "")
+        pos = e
+        if e > start and s < end:
+            first = t
+            break
+    _replace_span(t_nodes, start, end, new_text)
+    if first is not None and first.getparent() is not None:
+        _set_rtl(first.getparent())
+
+
+def _date_text(day, like: str = "") -> str:
+    """'7/12/2026' - in Arabic-Indic digits when the old date had any (also a mixed one)."""
+    text = f"{day.day}/{day.month}/{day.year}"
+    return text.translate(_TO_ARABIC) if any(c in AR_DIGITS for c in like) else text
 
 
 def shift_period_years(doc, shift: int) -> list:
@@ -2566,8 +2671,13 @@ def shift_period_years(doc, shift: int) -> list:
     changes = []
     for p, t_nodes, text in _doc_paragraphs(doc):
         for m in reversed(list(rx.finditer(text))):
-            for g in (6, 3):  # end year first so offsets stay valid even if a length changes
-                _replace_chars(t_nodes, m.start(g), m.group(g), _shift_year(m.group(g), shift))
+            for g in (4, 1):  # end date first so offsets stay valid even if a length changes
+                old = text[m.start(g):m.end(g + 2)]
+                d, mo, y = (int(m.group(i).translate(_TO_WESTERN)) for i in (g, g + 1, g + 2))
+                new = f"{d}/{mo}/{y + shift}"
+                if any(c in AR_DIGITS for c in old):
+                    new = new.translate(_TO_ARABIC)
+                _write_rtl(t_nodes, m.start(g), m.end(g + 2), new)
             new_text = "".join(t.text or "" for t in t_nodes)
             changes.append(f"«{m.group(0)}» → «{new_text[m.start():m.end()]}»")
     return list(reversed(changes))
@@ -2643,10 +2753,8 @@ def highlight_phrase_dates(doc, new_date=None, phrases=None) -> tuple:
                     found.append(f"«{m.group(0)}»")
                 else:
                     old = text[m.start(1):m.end(3)]
-                    new = f"{new_date.day}/{new_date.month}/{new_date.year}"
-                    if any(c in AR_DIGITS for c in old):
-                        new = new.translate(_TO_ARABIC)
-                    _replace_chars(t_nodes, m.start(1), old, new)
+                    new = _date_text(new_date, old)
+                    _write_rtl(t_nodes, m.start(1), m.end(3), new)
                     _highlight_span(p, m.start(1), m.start(1) + len(new), None)  # last year's highlight off
                     for r in p.iter(qn("w:r")):  # runs emptied by the replacement keep no highlight either
                         if not "".join(t.text or "" for t in r.findall(qn("w:t"))):
@@ -2666,10 +2774,8 @@ def set_report_date(doc, day=None) -> list:
     for p, t_nodes, text in list(_doc_paragraphs(doc)):
         for m in reversed(list(rx.finditer(text))):
             old = text[m.start(1):m.end(3)]
-            new = f"{day.day}/{day.month}/{day.year}"
-            if any(c in AR_DIGITS for c in old):
-                new = new.translate(_TO_ARABIC)
-            _replace_chars(t_nodes, m.start(1), old, new)
+            new = _date_text(day, old)
+            _write_rtl(t_nodes, m.start(1), m.end(3), new)
             changes.append(f"«{old}» → «{new}»")
     return changes
 
@@ -2856,7 +2962,7 @@ def apply_golive(doc, idx: int) -> tuple:
     q_rx = re.compile(_flex_regex(g["quality_phrase"]))
     occurrences = [(p, t_nodes, text, m) for p, t_nodes, text in _doc_paragraphs(doc) for m in q_rx.finditer(text)]
 
-    _replace_span(hit["t_nodes"], hit["start"], hit["end"], " " + year_text)
+    _write_rtl(hit["t_nodes"], hit["start"], hit["end"], " " + year_text)
     changes.append(f"«{hit['old']}» → «{year_text}»")
 
     # The one right after 'إنشاء وتشغيل ...' (same paragraph); else the first one when there are exactly quality_count
@@ -2875,7 +2981,7 @@ def apply_golive(doc, idx: int) -> tuple:
         elif re.match(rf"\s*(?:{_flex_regex(cfg['period_start'])}|{_flex_regex('من')})?\s*{_DATE_RX}", after):
             warnings.append(f"The first '{g['quality_phrase']}' already has a period after it - left as it is")
         else:
-            _replace_span(t_nodes, m.end() - 1, m.end(), text[m.end() - 1] + " " + period)
+            _write_rtl(t_nodes, m.end() - 1, m.end(), text[m.end() - 1] + " " + period)
             changes.append(f"«{g['quality_phrase']}» (1st) → «{g['quality_phrase']} {period}»")
 
     line = g.get("closing_line", "")
@@ -2990,22 +3096,10 @@ def generate_final_report(src_path: str, output_path: str, target_idx=None, deli
     source, why = dt_source(dt_path)
     dt_changes, dt_notes, dt_warnings = apply_dt_source(doc, source, why)  # before the dates are filled
     warnings += dt_warnings
-    # KPI sentence <- the KPI email day; the company's drive test sentence <- the drive test day (from the DT file)
-    dt_phrase = cfg["drive_test"]["date_phrase"]
-    kpi_phrases = [p for p in cfg["highlight_phrases"] if normalize_arabic(p) != normalize_arabic(dt_phrase)]
-    highlighted, not_found = highlight_phrase_dates(doc, delivery["date"] if delivery else None, kpi_phrases)
-    dt_day = excel_details(dt_path)["date"] if source == "company" else None
-    dt_done, dt_missing = highlight_phrase_dates(doc, dt_day.date() if dt_day is not None else None, [dt_phrase])
-    if source == "company":
-        if dt_missing:
-            warnings.append(f"Phrase not found, the drive test date was NOT filled: «{dt_phrase} D/M/Y»")
-        elif dt_day is None:
-            warnings.append(f"No date found inside the Drive Test file - the date after «{dt_phrase}» "
-                            f"was left highlighted, please fill it in")
-        else:
-            dt_changes += [f"date from the Drive Test file: {c}" for c in dt_done]
-    else:
-        highlighted += dt_done
+    # Both dates (the company's drive test + KPIs sentences) = the day the company sent them (KPI email)
+    highlighted, not_found = highlight_phrase_dates(doc, delivery["date"] if delivery else None)
+    if source != "company":  # 'طلب اللجنة بتاريخ' belongs to the company's drive test sentence only
+        not_found = [p for p in not_found if normalize_arabic(p) not in normalize_arabic(cfg["drive_test"]["by_company"])]
     if golive is None:
         ordinals = apply_text_ordinals(find_text_ordinals(doc, target_idx=target_idx))
     _ensure_parent(output_path)
@@ -3018,8 +3112,8 @@ def generate_final_report(src_path: str, output_path: str, target_idx=None, deli
     if not ordinals and not golive:
         warnings.append("No year ordinal (السنة الثانية ...) was changed inside the text")
     if delivery is None and highlighted:
-        warnings.append("No email with this year's KPIs found - the KPI date was NOT filled "
-                        "(left highlighted), please fill it in")
+        warnings.append("No email with this year's KPIs found - the dates the company sent its reports were "
+                        "NOT filled (left highlighted), please fill them in")
     return {"periods": periods, "report_date": report_date, "highlighted": highlighted, "ordinals": ordinals,
             "warnings": warnings, "delivery": delivery, "golive": golive,
             "dt_changes": dt_changes, "dt_notes": dt_notes}
@@ -4975,7 +5069,7 @@ class TelecomReportGUI:
             if r["period_warnings"]:
                 items.append(("warn", "The final report period does not match the Weekly data "
                                       "(see the Period Mismatch window)"))
-            items += [("warn", w) for w in dict.fromkeys(r["warnings"])]
+            items += [("problem" if w.startswith(RED_FLAG) else "warn", w) for w in dict.fromkeys(r["warnings"])]
             items += [("note", n) for n in r["notes"]]
             if r["problems"]:
                 items.append(("problem", "Stopped: the next year would be built on this one."))
@@ -5599,7 +5693,9 @@ class TelecomReportGUI:
             for key, sheet in selected_sheets.items():  # the 2G-4G reader may have used another sheet
                 if self.dt_sheet_vars[key].get() != sheet:
                     self.dt_sheet_vars[key].set(sheet)
-            preview_str = describe_dt_metrics(metrics)
+            flags = [w for w in dict.fromkeys(warnings_list) if w.startswith(RED_FLAG)]
+            warnings_list = [w for w in warnings_list if not w.startswith(RED_FLAG)]
+            preview_str = "".join(f"{f}\n" for f in flags) + ("\n" if flags else "") + describe_dt_metrics(metrics)
             if warnings_list:
                 unique_warnings = list(dict.fromkeys(warnings_list))
                 preview_str += "\n\n⚠ PLEASE CHECK (guessed columns / sheets - you confirm them when you generate):\n" + "\n".join(f"  - {w}" for w in unique_warnings)
@@ -5609,7 +5705,11 @@ class TelecomReportGUI:
             self.preview_text.insert(tk.END, preview_str)
             self.preview_text.config(state="disabled")
 
-            if warnings_list:
+            if flags:
+                self.status_label.config(text=f"🚩 RED FLAG - {len(flags)} call rate(s) above "
+                                              f"{config.DT_CONFIG['thresholds'].get('red_flag_pct', 10):g}%, see Step 3",
+                                         fg="red")
+            elif warnings_list:
                 self.status_label.config(text=f"Loaded with {len(set(warnings_list))} column fallback notice(s).", fg="#B25900")
             else:
                 self.status_label.config(text="Drive Test report loaded and live-previewed successfully.", fg="#0F5C7E")
@@ -5714,7 +5814,11 @@ class TelecomReportGUI:
                                      f"Report generated, but the year check failed:\n\n{output_path}{year_note}")
                 return
 
-            unique_warnings = list(dict.fromkeys(warnings_list))
+            flags = [w for w in dict.fromkeys(warnings_list) if w.startswith(RED_FLAG)]
+            if flags:
+                messagebox.showerror("🚩 RED FLAG - Drive Test calls",
+                                     "\n\n".join(flags) + "\n\nThe report was generated - check these numbers.")
+            unique_warnings = [w for w in dict.fromkeys(warnings_list) if not w.startswith(RED_FLAG)]
             warn_on_fallback = getattr(config, "COLUMN_MATCHING", {}).get("warn_on_fallback", True)
             period_issue = self._show_period_warnings(self.period_warnings if fr else [])
 
