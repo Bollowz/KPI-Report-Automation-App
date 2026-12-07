@@ -1,9 +1,28 @@
 # config.py
 
 # ==========================================
-# 1. WEEKLY REPORT (OSS) SETTINGS & METRIC NAMES
+# 0. REPORT TEMPLATES (2G-3G or 2G-4G)
 # ==========================================
-WEEKLY_CONFIG = {
+# Each report type has its OWN Weekly + Drive Test settings below (a sheet / column name can change for one only).
+# The app picks the type from the KPI report (see "detect") or you choose it under "Output year (ordinal)".
+TEMPLATES = {
+    "2G-3G": {"weekly": "WEEKLY_CONFIG_2G_3G", "dt": "DT_CONFIG_2G_3G",
+              "template_file": "KPIs_Template_2G-3G.docx"},
+    "2G-4G": {"weekly": "WEEKLY_CONFIG_2G_4G", "dt": "DT_CONFIG_2G_4G",
+              "template_file": "KPIs_Template_2G-4G.docx",
+              # In the kept part of last year's KPI report every '3G' becomes '4G'
+              "replace_words": {"3G": "4G"},
+              # 'The area is covered by 1 site (2G)' -> '... 1 site (2G – 4G)' (number of sites kept)
+              "covered_by": {"phrase": "The area is covered by", "old": "2G", "new": "(2G – 4G)"}},
+}
+TEMPLATE_DEFAULT = "2G-3G"
+# The KPI report (not the final report) is a 2G-4G one when this word is written at least min_count times
+TEMPLATE_DETECT = {"word": "4G", "min_count": 2, "template": "2G-4G"}
+
+# ==========================================
+# 1. WEEKLY REPORT (OSS) SETTINGS & METRIC NAMES - 2G-3G reports
+# ==========================================
+WEEKLY_CONFIG_2G_3G = {
     "sheet_name": "2G-3G Data",
     "date_col": ["DATE_ID", "Date", "Timestamp"],
     "network_col": ["Network", "Tech", "Technology"],
@@ -48,6 +67,46 @@ WEEKLY_CONFIG = {
 }
 
 # ==========================================
+# 1b. WEEKLY REPORT (OSS) - 2G-4G reports
+# ==========================================
+WEEKLY_CONFIG_2G_4G = {
+    "sheet_name": "2G-3G",
+    # A network that is not in the selected sheet is read from its own sheet (these names first, then any
+    # sheet whose Network column has it)
+    "network_sheets": {"4G": ["4G", "4G Data"]},
+    "date_col": ["DATE_ID", "Date", "Timestamp"],
+    "network_col": ["Network", "Tech", "Technology"],
+    "networks": ["2G", "4G"],
+    "metric_titles": {
+        "Avail_Active": "Average Availability",
+        "CFR": "CFR%",
+        "CDR_CELL": "CDR%",
+        "Calls": "Total Calls",
+        "DATA_MB": "Data Volume (MB)",
+        "SPEECH_TRAFFIC": "Speech Traffic"
+    },
+    "charts": {
+        "{{CHART_2G_AVAIL}}":         ("Avail_Active",   "mean", False, "2G"),
+        "{{CHART_2G_SPEECHTRAFFIC}}": ("SPEECH_TRAFFIC", "sum",  False, "2G"),
+        "{{CHART_2G_CDR}}":           ("CDR_CELL",       "mean", True,  "2G"),
+        "{{CHART_2G_CFR}}":           ("CFR",            "mean", True,  "2G"),
+
+        "{{CHART_4G_AVAIL}}":         ("Avail_Active",   "mean", False, "4G"),
+        "{{CHART_4G_DATAMB}}":        ("DATA_MB",        "sum",  False, "4G"),
+        "{{CHART_4G_SPEECHTRAFFIC}}": ("SPEECH_TRAFFIC", "sum",  False, "4G"),
+        "{{CHART_4G_CALLS}}":         ("Calls",          "sum",  False, "4G"),
+    },
+    "column_aliases": {
+        "Avail_Active":   ["Avail_Active", "Availability"],
+        "CFR":            ["CFR", "CFR%"],
+        "CDR_CELL":       ["CDR_CELL", "CDR%"],
+        "Calls":          ["Calls", "Total Calls"],
+        "DATA_MB":        ["DATA_MB", "Data Volume"],
+        "SPEECH_TRAFFIC": ["SPEECH_TRAFFIC", "Speech Traffic"]
+    }
+}
+
+# ==========================================
 # 2. CHART VISUAL STYLING
 # ==========================================
 CHART_STYLE = {
@@ -78,9 +137,26 @@ COLUMN_MATCHING = {
 }
 
 # ==========================================
-# 4. DRIVE TEST (DT) REPORT SETTINGS & PLACEHOLDERS
+# 4. DRIVE TEST (DT) REPORT SETTINGS & PLACEHOLDERS - 2G-3G reports
 # ==========================================
-DT_CONFIG = {
+DT_CONFIG_2G_3G = {
+    "sheet_labels": {
+        "cdr_cbr":    "DT - CDR & CBR Sheet:",
+        "rx_2g":      "DT - 2G Rx Level Sheet:",
+        "rx_3g":      "DT - 3G Rx Level Sheet:",
+        "data_exp":   "DT - Data Export Sheet:",
+        "setup_time": "DT - Session Setup Time Sheet:",
+        "polqa":      "DT - POLQA Voice Sheet:"
+    },
+    # Which column keys live on which sheet
+    "sheet_columns": {
+        "cdr_cbr":    ["attempt", "setup", "established", "end"],
+        "rx_2g":      ["rx_2g_val"],
+        "rx_3g":      ["rx_3g_val"],
+        "data_exp":   ["http_start", "http_end", "post_start", "post_end"],
+        "setup_time": ["setup_val"],
+        "polqa":      ["polqa_val"],
+    },
     "sheets": {
         "cdr_cbr":    "CDR & CBR",
         "rx_2g":      "2G Idle - received level",
@@ -129,6 +205,79 @@ DT_CONFIG = {
 }
 
 # ==========================================
+# 4b. DRIVE TEST (DT) - 2G-4G reports
+# ==========================================
+DT_CONFIG_2G_4G = {
+    "sheet_labels": {
+        "cbr":        "DT - Calls (CBR) Sheet:",
+        "rx_2g":      "DT - 2G Rx Level Sheet:",
+        "setup_time": "DT - Call Setup Time Sheet:",
+        "polqa":      "DT - POLQA Score Sheet:",
+        "http_dl":    "DT - HTTP Download Sheet:",
+        "http_ul":    "DT - HTTP Upload Sheet:"
+    },
+    "sheet_columns": {
+        "cbr":        ["attempt", "setup", "end"],
+        "rx_2g":      ["rx_2g_val"],
+        "setup_time": ["setup_val"],
+        "polqa":      ["polqa_val"],
+        "http_dl":    ["dl_val"],
+        "http_ul":    ["ul_val"],
+    },
+    # Sheet names are only a first guess: when the sheet does not have its column (or its dates are not the
+    # drive test day), every other sheet is searched for that column.
+    "sheets": {
+        "cbr":        "CBR",
+        "rx_2g":      "Rxlevel",
+        "setup_time": "PolQa Auto Call Setup time",
+        "polqa":      "POLQA Score",
+        "http_dl":    "HTTP_DL",
+        "http_ul":    "HTTP_UL"
+    },
+    "columns": {
+        "attempt":   ["Call Attempt"],
+        "setup":     ["Call Setup"],
+        "end":       ["Call End"],
+        # Optional: a column of drop events, when the file has one (else drops come from the event order)
+        "drop":      ["Call Drop", "Call Dropped", "Dropped Call"],
+        "rx_2g_val": ["RxLevSub (dBm) - .Server", "RxLevSub (dBm)", "RxLevSub"],
+        "polqa_val": ["POLQA SWB Score DL", "POLQA"],
+        "setup_val": ["Call_Setup_Time_sec", "Call Setup Time"],
+        "dl_val":    ["HTTP_Download_Average_Throughput", "HTTP Download Throughput"],
+        "ul_val":    ["HTTP_Upload_Average_Throughput", "HTTP Upload Throughput"]
+    },
+    "thresholds": {
+        "rx_min_dbm": -90.0,          # samples below this are 'bad'
+        "polqa_min_mos": 1.6,         # % of samples below this
+        "setup_max_sec": 15.0,        # % of call setups longer than this
+        "same_call_seconds": 1.0,     # setup time rows this close together are the same call (you are told)
+        "percentile": 10,             # HTTP DL / UL 10th percentile throughput
+        # 'inclusive' = Excel PERCENTILE / PERCENTILE.INC, 'exclusive' = PERCENTILE.EXC
+        "percentile_method": "inclusive",
+        "kbps_per_mbps": 1024         # throughput columns are in kbps
+    },
+    "placeholders": {
+        "{{DT_ATTEMPTS}}": "attempts",
+        "{{DT_BLOCKS}}": "blocks",
+        "{{DT_DROPS}}": "drops",
+        "{{DT_AUTOCALLS_%}}": "setup_success_pct",
+        "{{DT_DROPS_%}}": "drops_pct",
+        "{{DT_SIGNAL_AVG_2G}}": "avg_2g",
+        "{{DT_TOTAL_SAMPLES_2G}}": "total_2g",
+        "{{DT_BAD_SAMPLES_2G}}": "bad_2g",
+        "{{DT_GOOD_SAMPLES_2G}}": "good_2g",
+        "{{DT_VOICE_SAMPLES_BELOW_1.6_%}}": "bad_polqa_pct",
+        "{{DT_SETUP_TIME_ABOVE_2_%}}": "slow_setup_pct",
+        "{{DT_DL_10TH_PERCENTILE}}": "dl_p10",
+        "{{DT_UL_10TH_PERCENTILE}}": "ul_p10"
+    }
+}
+
+# The ACTIVE report type's settings (the app switches these between the sections above)
+WEEKLY_CONFIG = WEEKLY_CONFIG_2G_3G
+DT_CONFIG = DT_CONFIG_2G_3G
+
+# ==========================================
 # 5. PREVIOUS YEAR REPORT (auto-detected next to the Weekly OSS file)
 # ==========================================
 PREVIOUS_REPORT = {
@@ -136,8 +285,10 @@ PREVIOUS_REPORT = {
     # File name must contain this (Arabic-normalized + fuzzy matched)
     "name_keyword": "مؤشرات الجودة",
     "name_fuzzy_cutoff": 0.8,
-    # Everything after this phrase is deleted, then the filled template is inserted right after it
+    # Everything after this phrase is deleted, then the filled template is inserted right after it.
+    # It may go on with ', 2G & 4G short & long calls.' (anchor_tail; a 3G there becomes 4G in 2G-4G reports)
     "anchor_phrase": "short and long calls measurements that are intended to assess Call Drop Rate and Call Block Rate.",
+    "anchor_tail": "2G & 4G short & long calls",
     # Year ordinals in file names, in order. The output name bumps to the next one.
     "ordinals": [
         "الأولى", "الثانية", "الثالثة", "الرابعة", "الخامسة",

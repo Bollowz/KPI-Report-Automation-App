@@ -167,7 +167,9 @@ def prompt_user_for_column(
 # ==========================================
 # REVIEW WINDOW: confirm guessed sheet / column names before generating
 # ==========================================
-_SECTION_LABELS = {"WEEKLY_CONFIG": "Weekly OSS", "DT_CONFIG": "Drive Test", "GOOGLE_EARTH": "Google Earth (DT)"}
+_SECTION_LABELS = {"WEEKLY_CONFIG": "Weekly OSS", "DT_CONFIG": "Drive Test", "GOOGLE_EARTH": "Google Earth (DT)",
+                   "WEEKLY_CONFIG_2G_3G": "Weekly OSS", "DT_CONFIG_2G_3G": "Drive Test",
+                   "WEEKLY_CONFIG_2G_4G": "Weekly OSS", "DT_CONFIG_2G_4G": "Drive Test"}
 
 
 def _guess_title(g: dict) -> str:
@@ -513,33 +515,63 @@ def generate_weekly_charts(weekly_path: str, selected_sheet: str, warnings_list:
     if selected_sheet not in xls.sheet_names:
         raise ReportAutomationError(f"[{file_label}] Selected sheet '{selected_sheet}' not found.")
 
-    df = pd.read_excel(xls, sheet_name=selected_sheet)
-
     aliases_cfg = cfg.get("column_aliases", {})
-    needed_items = {
-        "date_col": cfg["date_col"],
-        "network_col": cfg["network_col"]
-    }
-    for _, (col_key, _, _, _) in cfg["charts"].items():
-        needed_items[col_key] = aliases_cfg.get(col_key, col_key)
+    loaded = {}  # sheet -> (df, col_map)
 
-    col_map = resolve_columns(
-        df, needed_items, selected_sheet, file_label, warnings_list, parent_root, "WEEKLY_CONFIG"
-    )
-    date_col = col_map["date_col"]
-    net_col = col_map["network_col"]
+    def load(sheet, nets):
+        """The sheet with the date/network columns + the metric columns of the charts of these networks."""
+        if sheet not in loaded:
+            df = pd.read_excel(xls, sheet_name=sheet)
+            needed_items = {"date_col": cfg["date_col"], "network_col": cfg["network_col"]}
+            for col_key, _, _, net in cfg["charts"].values():
+                if net in nets:
+                    needed_items[col_key] = aliases_cfg.get(col_key, col_key)
+            col_map = resolve_columns(df, needed_items, sheet, file_label, warnings_list, parent_root, "WEEKLY_CONFIG")
+            df[col_map["date_col"]] = pd.to_datetime(df[col_map["date_col"]], errors="coerce")
+            df = df.dropna(subset=[col_map["date_col"]]).sort_values(by=col_map["date_col"])
+            df[col_map["network_col"]] = df[col_map["network_col"]].astype(str).str.strip()
+            loaded[sheet] = (df, col_map)
+        return loaded[sheet]
 
-    df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
-    df = df.dropna(subset=[date_col]).sort_values(by=date_col)
-    df[net_col] = df[net_col].astype(str).str.strip()
+    def _networks_in(sheet):
+        try:
+            head = pd.read_excel(xls, sheet_name=sheet)
+        except Exception:
+            return set()
+        col = next((c for c in head.columns if str(c).strip().lower() in
+                    {a.strip().lower() for a in cfg["network_col"]}), None)
+        return set(head[col].astype(str).str.strip()) if col is not None else set()
+
+    # Which sheet each network's charts come from: the selected one, else its own sheet (network_sheets names,
+    # then any sheet whose Network column has it)
+    nets = list(dict.fromkeys(net for _, _, _, net in cfg["charts"].values()))
+    in_selected = _networks_in(selected_sheet)
+    sheet_of = {}
+    for net in nets:
+        if net in in_selected:
+            sheet_of[net] = selected_sheet
+            continue
+        names = cfg.get("network_sheets", {}).get(net, [])
+        own = _find_sheet_strict([x for x in xls.sheet_names if x != selected_sheet], names) if names else None
+        if own is None or net not in _networks_in(own):
+            own = next((x for x in xls.sheet_names if x != selected_sheet and net in _networks_in(x)), None)
+        if own is None:
+            raise ReportAutomationError(f"[{file_label}] No rows found for Network = '{net}' in sheet "
+                                        f"'{selected_sheet}' or any other sheet.")
+        sheet_of[net] = own
+        if own.strip().lower() not in {n.strip().lower() for n in names}:
+            warnings_list.append(f"[{file_label}] {net} charts read from sheet '{own}' (its Network column has {net})")
 
     chart_images = {}
 
     for tag, (metric_key, agg_func, is_pct, net_filter) in cfg["charts"].items():
+        sheet = sheet_of[net_filter]
+        df, col_map = load(sheet, [n for n in nets if sheet_of[n] == sheet])
+        date_col, net_col = col_map["date_col"], col_map["network_col"]
         metric_col = col_map[metric_key]
         sub = df[df[net_col] == net_filter].copy()
         if sub.empty:
-            raise ReportAutomationError(f"[{file_label} -> Sheet '{selected_sheet}'] No rows found for Network = '{net_filter}'.")
+            raise ReportAutomationError(f"[{file_label} -> Sheet '{sheet}'] No rows found for Network = '{net_filter}'.")
 
         sub[metric_col] = pd.to_numeric(sub[metric_col], errors="coerce")
         grouped = (
@@ -651,6 +683,13 @@ def generate_weekly_charts(weekly_path: str, selected_sheet: str, warnings_list:
 # 2. DRIVE TEST METRICS EXTRACTION
 # ==========================================
 def extract_dt_metrics(dt_path: str, selected_sheets: dict, warnings_list: list, parent_root=None) -> dict:
+    warnings_list += dt_date_notices(dt_path)
+    if config.DT_CONFIG is config.DT_CONFIG_2G_4G:
+        return extract_dt_metrics_2g4g(dt_path, selected_sheets, warnings_list, parent_root)
+    return extract_dt_metrics_2g3g(dt_path, selected_sheets, warnings_list, parent_root)
+
+
+def extract_dt_metrics_2g3g(dt_path: str, selected_sheets: dict, warnings_list: list, parent_root=None) -> dict:
     cfg = config.DT_CONFIG
     cols = cfg["columns"]
     thresh = cfg["thresholds"]
@@ -751,6 +790,261 @@ def extract_dt_metrics(dt_path: str, selected_sheets: dict, warnings_list: list,
         tag: calc_values[calc_key]
         for tag, calc_key in cfg["placeholders"].items()
     }
+
+
+def _sheet_day(xls, sheet: str):
+    """Most common day in a DT sheet's Date column (None if it has none)."""
+    return _date_summary(_date_column(xls, sheet, config.GOOGLE_EARTH["columns"]["gps_date"]), "mode")[1]
+
+
+def _sheet_days(xls, sheet: str) -> list:
+    """Every different day in a sheet's Date column (text dates month-first, like Excel), sorted."""
+    values = _date_column(xls, sheet, config.GOOGLE_EARTH["columns"]["gps_date"])
+    if values is None:
+        return []
+    try:
+        days = pd.to_datetime(values, errors="coerce", format="mixed").dropna().dt.normalize()
+    except (ValueError, TypeError):
+        return []
+    return sorted(set(days))
+
+
+def dt_date_notices(dt_path: str) -> list:
+    """A notice when one Drive Test file holds more than one day (e.g. a sheet from another drive)."""
+    try:
+        xls = excel_file(dt_path)
+    except Exception:
+        return []
+    per_sheet = {sheet: _sheet_days(xls, sheet) for sheet in xls.sheet_names}
+    days = sorted({d for ds in per_sheet.values() for d in ds})
+    if len(days) < 2:
+        return []
+    detail = "; ".join(f"'{sh}': {', '.join(_d(d) for d in ds)}" for sh, ds in per_sheet.items() if ds)
+    return [f"[{os.path.basename(dt_path)}] {len(days)} different dates in this Drive Test file - {detail}. "
+            f"Is a sheet from another drive? Please check"]
+
+
+def _find_col(df: pd.DataFrame, aliases: list):
+    """A column by its known names (exact, then close) without asking - None if the sheet does not have it."""
+    cols = [str(c) for c in df.columns]
+    cutoff = getattr(config, "COLUMN_MATCHING", {}).get("similarity_cutoff", 0.65)
+    hit = _match_exact(aliases, cols) or _match_fuzzy(aliases, cols, cutoff)
+    return df.columns[hit[0]] if hit else None
+
+
+def same_call_groups(df: pd.DataFrame, seconds: float):
+    """
+    Rows of a call setup time sheet grouped by time: rows at most `seconds` apart are the same call.
+    Returns the number of calls, or None when the sheet has no readable Time column.
+    """
+    col = _find_col(df, config.GOOGLE_EARTH["columns"]["gps_time"])
+    if col is None:
+        return None
+    times = pd.to_datetime(df[col].astype(str), errors="coerce", format="mixed").dropna().sort_values()
+    if times.empty:
+        return None
+    gaps = times.diff().dt.total_seconds().fillna(seconds + 1)
+    return int((gaps > seconds).sum())
+
+
+def _has_column(xls, sheet: str, aliases: list) -> bool:
+    """Does the sheet have one of these columns (header row 1 or 2, exact or close)?"""
+    try:
+        head = pd.read_excel(xls, sheet_name=sheet, nrows=1)
+    except Exception:
+        return False
+    row1 = [str(c) for c in head.columns]
+    row2 = [str(v).strip() if pd.notna(v) else "" for v in head.iloc[0]] if len(head) else []
+    cutoff = getattr(config, "COLUMN_MATCHING", {}).get("similarity_cutoff", 0.65)
+    return any(_match_exact(aliases, r) or _match_fuzzy(aliases, r, cutoff) for r in (row1, row2))
+
+
+def find_dt_sheet(xls, key: str, selected, col_key: str, drive_day, file_label: str, warnings_list: list) -> str:
+    """
+    The sheet that really holds a metric: the selected one when it has the column (and the drive test day),
+    else any other sheet that does. Sheet names change, column names say what the data is
+    (e.g. call setup times in a sheet named 'CST'). Data of another day (another drive) is used only if
+    nothing else has the column, with a warning.
+    """
+    aliases = config_alias_list("DT_CONFIG", col_key)
+    names = [selected] if selected in xls.sheet_names else []
+    names += [s for s in xls.sheet_names if s not in names]
+    other_day = []
+    for sheet in names:
+        if not _has_column(xls, sheet, aliases):
+            continue
+        day = _sheet_day(xls, sheet)
+        if drive_day is not None and day is not None and day.date() != drive_day.date():
+            other_day.append((sheet, day))
+            continue
+        if sheet != selected:
+            why = (f"its dates ({_d(other_day[0][1])}) are not the drive test day ({_d(drive_day)})"
+                   if other_day and other_day[0][0] == selected else f"it has no '{aliases[0]}' column")
+            warnings_list.append(f"[{file_label}] {key}: used sheet '{sheet}' instead of '{selected}' - {why}")
+        return sheet
+    if other_day:
+        sheet, day = other_day[0]
+        warnings_list.append(f"[{file_label}] {key}: sheet '{sheet}' is from {_d(day)}, not the drive test day "
+                             f"({_d(drive_day)}) - please check")
+        return sheet
+    return selected if selected in xls.sheet_names else xls.sheet_names[0]  # resolve_columns asks the user
+
+
+def count_call_events(df: pd.DataFrame, cols: dict) -> dict:
+    """
+    Calls from the event columns, row by row in time order ('attempt' needed; 'setup', 'end', 'drop' optional).
+    - set up, then 'Call End' -> a good call; set up, then the next 'Call Attempt' without an end -> a drop
+      (or a row in the drop column); attempt without a setup -> a block (attempts - setups).
+    - No setup column: a call that ends was set up; an attempt that never ends is a failed call that can be a
+      block OR a drop - counted as a block, with a notice ('unsure').
+    - No end column (and no drop column): drops can't be seen - 0, with a notice.
+    - A call still open when the file ends is not a drop ('open'). Events out of order are counted in 'odd'.
+    Returns {attempts, setups, drops, open, unsure, odd, notes}.
+    """
+    has_setup, has_end = "setup" in cols, ("end" in cols or "drop" in cols)
+    attempts = setups = drops = unsure = odd = 0
+    state = None  # None / 'attempt' / 'setup' / 'ended'
+    for _, row in df.iterrows():
+        has = {k: pd.notna(row[c]) and str(row[c]).strip() != "" for k, c in cols.items()}
+        if has.get("attempt"):
+            if state == "setup" and has_end:
+                drops += 1
+            elif state == "attempt" and not has_setup:
+                unsure += 1
+            attempts += 1
+            state = "attempt"
+        if has.get("setup"):
+            if state != "attempt":
+                odd += 1  # setup without an attempt before it
+            setups += 1
+            state = "setup"
+        if has.get("drop") or has.get("end"):
+            if state == "attempt" and not has_setup:
+                setups += 1  # it ended, so it was set up
+            elif state != "setup":
+                odd += 1  # end without a set-up call
+            if has.get("drop"):
+                drops += 1
+            state = "ended"
+    if state == "attempt" and not has_setup:
+        unsure += 1
+    notes = []
+    if not has_setup:
+        notes.append(f"no 'Call Setup' column - a call that ends was taken as set up; {unsure} attempt(s) that never "
+                     f"ended could be blocks OR drops (counted as blocks), please check")
+    if not has_end:
+        notes.append("no 'Call End' column - dropped calls can't be seen (0 drops written), please check")
+    if odd:
+        notes.append(f"{odd} call event(s) out of order (a setup without an attempt, or an end without a "
+                     f"set-up call), please check")
+    if setups > attempts:
+        notes.append(f"more setups ({setups}) than attempts ({attempts}), please check")
+    return {"attempts": attempts, "setups": setups, "drops": drops, "open": int(state == "setup" and has_end),
+            "unsure": unsure, "odd": odd, "notes": notes}
+
+
+def extract_dt_metrics_2g4g(dt_path: str, selected_sheets: dict, warnings_list: list, parent_root=None) -> dict:
+    """Drive test metrics of the 2G-4G template (DT_CONFIG_2G_4G). Each sheet is checked by its columns."""
+    cfg = config.DT_CONFIG_2G_4G
+    cols, thresh = cfg["columns"], cfg["thresholds"]
+    file_label = os.path.basename(dt_path)
+    xls = excel_file(dt_path)
+    rx_sheet = find_dt_sheet(xls, "rx_2g", selected_sheets.get("rx_2g"), "rx_2g_val", None, file_label, warnings_list)
+    drive_day = _sheet_day(xls, rx_sheet)
+    used = {"rx_2g": rx_sheet}
+
+    def series(key, col_key):
+        sheet = used.get(key) or find_dt_sheet(xls, key, selected_sheets.get(key), col_key, drive_day,
+                                               file_label, warnings_list)
+        used[key] = sheet
+        df = pd.read_excel(xls, sheet_name=sheet)
+        m = resolve_columns(df, {col_key: cols[col_key]}, sheet, file_label, warnings_list, parent_root, "DT_CONFIG")
+        return pd.to_numeric(df[m[col_key]], errors="coerce").dropna()
+
+    # --- 2G Rx level ---
+    rx = series("rx_2g", "rx_2g_val")
+    if len(rx) and (rx > 0).any():
+        warnings_list.append(f"[{file_label} | {used['rx_2g']}] {int((rx > 0).sum())} Rx level value(s) are not "
+                             f"negative - please check the column")
+    total_2g = int(len(rx))
+    bad_2g = int((rx < thresh["rx_min_dbm"]).sum())
+
+    # --- Calls: attempts / setups / drops ---
+    cbr = find_dt_sheet(xls, "cbr", selected_sheets.get("cbr"), "attempt", drive_day, file_label, warnings_list)
+    used["cbr"] = cbr
+    df_cbr = pd.read_excel(xls, sheet_name=cbr)
+    cbr_map = resolve_columns(df_cbr, {"attempt": cols["attempt"]}, cbr, file_label, warnings_list, parent_root,
+                              "DT_CONFIG")
+    for k in ("setup", "end", "drop"):  # optional: count_call_events says what it could not tell
+        col = _find_col(df_cbr, config_alias_list("DT_CONFIG", k)) if k in cols else None
+        if col is not None:
+            cbr_map[k] = col
+    calls = count_call_events(df_cbr, cbr_map)
+    warnings_list += [f"[{file_label} | {cbr}] {n}" for n in calls["notes"]]
+    if calls["open"]:
+        warnings_list.append(f"[{file_label} | {cbr}] the last call was set up but the file ends before its "
+                             f"'Call End' - not counted as a drop")
+    attempts, setups, drops = calls["attempts"], calls["setups"], calls["drops"]
+
+    # --- POLQA, call setup time, HTTP throughput ---
+    polqa = series("polqa", "polqa_val")
+    setup = series("setup_time", "setup_val")
+    n_calls = same_call_groups(pd.read_excel(xls, sheet_name=used["setup_time"]), thresh.get("same_call_seconds", 1.0))
+    if n_calls and n_calls < len(setup):
+        warnings_list.append(
+            f"[{file_label} | {used['setup_time']}] {len(setup)} setup times but only {n_calls} call(s): rows "
+            f"less than {thresh.get('same_call_seconds', 1.0):g} s apart belong to the same call - the % over "
+            f"{thresh['setup_max_sec']:g} s is counted over all {len(setup)} rows")
+    if n_calls and n_calls != setups:
+        warnings_list.append(f"[{file_label}] {n_calls} call(s) in the setup time sheet '{used['setup_time']}' but "
+                             f"{setups} 'Call Setup' event(s) in '{cbr}' - please check")
+    method = "weibull" if thresh.get("percentile_method") == "exclusive" else "linear"
+
+    def p10(key, col_key):
+        v = series(key, col_key)
+        return float(np.percentile(v, thresh["percentile"], method=method)) / thresh["kbps_per_mbps"] if len(v) else 0.0
+
+    pct = lambda part, whole: (part / whole * 100.0) if whole else 0.0
+    values = {
+        "attempts": f"{attempts}",
+        "blocks": f"{max(0, attempts - setups)}",
+        "drops": f"{drops}",
+        "setup_success_pct": f"{pct(setups, attempts):.2f}%",
+        "drops_pct": f"{pct(drops, setups):.2f}%",
+        "avg_2g": f"{float(rx.mean()) if total_2g else 0.0:.2f}",
+        "total_2g": f"{total_2g}",
+        "bad_2g": f"{bad_2g}",
+        "good_2g": f"{total_2g - bad_2g}",
+        "bad_polqa_pct": f"{pct(int((polqa < thresh['polqa_min_mos']).sum()), len(polqa)):.2f}",
+        "slow_setup_pct": f"{pct(int((setup > thresh['setup_max_sec']).sum()), len(setup)):.2f}",
+        "dl_p10": f"{p10('http_dl', 'dl_val'):.2f}",
+        "ul_p10": f"{p10('http_ul', 'ul_val'):.2f}",
+    }
+    selected_sheets.update({k: v for k, v in used.items() if k in selected_sheets})  # show the sheets really used
+    return {tag: values[key] for tag, key in cfg["placeholders"].items()}
+
+
+def describe_dt_metrics(m: dict) -> str:
+    """Step 3 preview of the extracted Drive Test values (2G-3G or 2G-4G placeholders)."""
+    g = lambda tag: m.get("{{" + tag + "}}", "-")
+    lines = [f"[{active_template()}]",
+             f"• Call Attempts: {g('DT_ATTEMPTS')}   |   Blocks: {g('DT_BLOCKS')}   |   Drops: {g('DT_DROPS')} "
+             f"({g('DT_DROPS_%')})",
+             f"• 2G Signal Avg: {g('DT_SIGNAL_AVG_2G')} dBm (Total: {g('DT_TOTAL_SAMPLES_2G')}, "
+             f"Bad < -90dBm: {g('DT_BAD_SAMPLES_2G')})"]
+    if "{{DT_AUTOCALLS_%}}" in m:
+        lines += [f"• Call Setup Success: {g('DT_AUTOCALLS_%')}   |   Setups > 15 s: {g('DT_SETUP_TIME_ABOVE_2_%')}%"
+                  f"   |   POLQA < 1.6 MOS: {g('DT_VOICE_SAMPLES_BELOW_1.6_%')}%",
+                  f"• HTTP 10th percentile: DL {g('DT_DL_10TH_PERCENTILE')} Mbps   |   UL {g('DT_UL_10TH_PERCENTILE')} Mbps"]
+    else:
+        lines[1] = (f"• Call Attempts: {g('DT_ATTEMPTS')}   |   Blocks: {g('DT_BLOCKS')} ({g('DT_BLOCKS_%')})   |   "
+                    f"Drops: {g('DT_DROPS')} ({g('DT_DROPS_%')})")
+        lines += [f"• 3G Signal Avg: {g('DT_SIGNAL_AVG_3G')} dBm (Total: {g('DT_TOTAL_SAMPLES_3G')}, "
+                  f"Bad < -90dBm: {g('DT_BAD_SAMPLES_3G')})",
+                  f"• Data Session Block Rate: {g('DT_SESSION_BLOCK_%')}   |   Session Setup Avg: "
+                  f"{g('DT_SESSION_SETUP_TIME_AVG')}s",
+                  f"• POLQA Voice Samples < 2.8 MOS: {g('DT_VOICE_SAMPLES_BELOW_2.8_%')}"]
+    return "\n".join(lines)
 
 
 # ==========================================
@@ -1228,9 +1522,57 @@ def _load_learned() -> dict:
     try:
         with open(LEARNED_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(data, dict):
+        return {}
+    for kind in ("sheets", "columns"):  # names learned before the 2G-4G type existed belong to 2G-3G
+        part = data.get(kind, {})
+        for old, new in (("DT_CONFIG", "DT_CONFIG_2G_3G"), ("WEEKLY_CONFIG", "WEEKLY_CONFIG_2G_3G")):
+            if old in part:
+                merged = part.setdefault(new, {})
+                for key, names in part.pop(old).items():
+                    merged.setdefault(key, [])
+                    merged[key] += [n for n in names if n not in merged[key]]
+    return data
+
+
+# ---------- Report type: 2G-3G or 2G-4G (each has its own WEEKLY_CONFIG_* / DT_CONFIG_* in config.py) ----------
+_ACTIVE_TEMPLATE = {"name": config.TEMPLATE_DEFAULT}
+
+
+def active_template() -> str:
+    return _ACTIVE_TEMPLATE["name"]
+
+
+def set_template(name: str) -> bool:
+    """Makes config.WEEKLY_CONFIG / config.DT_CONFIG point to the report type's own sections. True if it changed."""
+    if name not in config.TEMPLATES:
+        name = config.TEMPLATE_DEFAULT
+    t = config.TEMPLATES[name]
+    changed = name != _ACTIVE_TEMPLATE["name"]
+    _ACTIVE_TEMPLATE["name"] = name
+    config.WEEKLY_CONFIG = getattr(config, t["weekly"])
+    config.DT_CONFIG = getattr(config, t["dt"])
+    return changed
+
+
+def real_section(section: str) -> str:
+    """'DT_CONFIG' / 'WEEKLY_CONFIG' -> the active report type's own section name (e.g. 'DT_CONFIG_2G_4G')."""
+    t = config.TEMPLATES[active_template()]
+    return {"WEEKLY_CONFIG": t["weekly"], "DT_CONFIG": t["dt"]}.get(section, section)
+
+
+def _is_weekly(section: str) -> bool:
+    return section.startswith("WEEKLY_CONFIG")
+
+
+def dt_sheet_columns(cfg=None) -> dict:
+    """{DT sheet key: [column keys on it]} of the active (or given) DT settings."""
+    return (cfg or config.DT_CONFIG)["sheet_columns"]
+
+
+set_template(config.TEMPLATE_DEFAULT)
 
 
 def _column_section(section: str, key: str) -> str:
@@ -1242,9 +1584,9 @@ def _column_section(section: str, key: str) -> str:
 
 def config_alias_list(section: str, key: str) -> list:
     """The (live) list of known column names in config for a column key. Single strings become lists."""
-    section = _column_section(section, key)
+    section = real_section(_column_section(section, key))
     cfg = getattr(config, section)
-    if section == "WEEKLY_CONFIG":
+    if _is_weekly(section):
         holder = cfg if key in ("date_col", "network_col") else cfg.setdefault("column_aliases", {})
         holder.setdefault(key, [key])
     else:
@@ -1256,8 +1598,9 @@ def config_alias_list(section: str, key: str) -> list:
 
 def sheet_names_for(section: str, key: str) -> list:
     """Known names of a sheet: the config.py name, then the learned ones."""
+    section = real_section(section)
     cfg = getattr(config, section)
-    base = cfg["sheet_name"] if section == "WEEKLY_CONFIG" else cfg["sheets"][key]
+    base = cfg["sheet_name"] if _is_weekly(section) else cfg["sheets"][key]
     learned = _load_learned().get("sheets", {}).get(section, {}).get(key, [])
     return [base] + [n for n in learned if n != base]
 
@@ -1274,8 +1617,7 @@ def _apply_learned_columns():
 
 def learn_name(kind: str, section: str, key: str, name: str) -> bool:
     """Saves a confirmed sheet/column name (kind 'sheets' or 'columns') to learned_aliases.json + memory."""
-    if kind == "columns":
-        section = _column_section(section, key)
+    section = real_section(_column_section(section, key) if kind == "columns" else section)
     data = _load_learned()
     names = data.setdefault(kind, {}).setdefault(section, {}).setdefault(key, [])
     if name not in names:
@@ -1325,7 +1667,7 @@ def match_checks(weekly=None, weekly_sheet=None, dt=None, dt_sheets=None, metric
     if weekly:
         checks.append((weekly, "WEEKLY_CONFIG", "sheet_name", weekly_sheet, _weekly_column_keys()))
     if dt:
-        for key, col_keys in DT_SHEET_COLUMNS.items():
+        for key, col_keys in dt_sheet_columns().items():
             cols = [("DT_CONFIG", c) for c in col_keys] if metrics else []
             if key == "rx_2g" and ge:
                 cols += [("GOOGLE_EARTH", c) for c in config.GOOGLE_EARTH["columns"]]
@@ -1393,14 +1735,6 @@ def find_match_guesses(checks: list) -> list:
 # DRIVE TEST FILE AUTO-DETECTION & OUTPUT NAMING
 # ==========================================
 # Which DT column keys live on which DT sheet (mirrors extract_dt_metrics)
-DT_SHEET_COLUMNS = {
-    "cdr_cbr":    ["attempt", "setup", "established", "end"],
-    "rx_2g":      ["rx_2g_val"],
-    "rx_3g":      ["rx_3g_val"],
-    "data_exp":   ["http_start", "http_end", "post_start", "post_end"],
-    "setup_time": ["setup_val"],
-    "polqa":      ["polqa_val"],
-}
 DT_MIN_SHEET_RATIO = 0.6    # >= 60% of expected DT sheets must be found
 DT_MIN_COLUMN_RATIO = 0.6   # >= 60% of expected DT columns must be found in those sheets
 
@@ -1419,12 +1753,23 @@ def _find_sheet_strict(available_sheets: list, target_name: str):
     return norm_map[close[0]] if close else None
 
 
-def score_dt_candidate(path: str) -> float:
+def dt_template_of(path: str):
+    """(report type, score) of the DT layout an Excel file matches best ((None, 0) when none)."""
+    scores = {name: score_dt_candidate(path, name) for name in config.TEMPLATES}
+    best = max(scores, key=scores.get)
+    return (best, scores[best]) if scores[best] > 0 else (None, 0.0)
+
+
+def score_dt_candidate(path: str, template=None) -> float:
     """
     Silently checks whether an Excel file looks like a Drive Test report
     (sheet names + header names in row 1 or 2). Returns a 0..1 score, or 0 if it fails the thresholds.
+    template None = the best score of every report type's DT layout.
     """
-    cfg = config.DT_CONFIG
+    if template is None:
+        return max(score_dt_candidate(path, name) for name in config.TEMPLATES)
+    section = config.TEMPLATES[template]["dt"]
+    cfg = getattr(config, section)
     try:
         xls = excel_file(path)
     except Exception:
@@ -1432,7 +1777,7 @@ def score_dt_candidate(path: str) -> float:
 
     found_sheets = {}
     for key in cfg["sheets"]:
-        s = _find_sheet_strict(xls.sheet_names, sheet_names_for("DT_CONFIG", key))
+        s = _find_sheet_strict(xls.sheet_names, sheet_names_for(section, key))
         if s:
             found_sheets[key] = s
     sheet_ratio = len(found_sheets) / len(cfg["sheets"])
@@ -1440,7 +1785,7 @@ def score_dt_candidate(path: str) -> float:
         return 0.0
 
     total_cols, found_cols = 0, 0
-    for key, col_keys in DT_SHEET_COLUMNS.items():
+    for key, col_keys in dt_sheet_columns(cfg).items():
         total_cols += len(col_keys)
         if key not in found_sheets:
             continue
@@ -1822,9 +2167,88 @@ def _para_text(p_elm) -> str:
     return "".join(t.text or "" for t in p_elm.iter(qn("w:t")))
 
 
+def _anchor_regex():
+    """The anchor phrase, optionally followed by ', 2G & 4G short & long calls' (3G or 4G, & or 'and')."""
+    cfg = config.PREVIOUS_REPORT
+    rx = r"[\W_]+".join(map(re.escape, re.findall(r"\w+", cfg["anchor_phrase"])))
+    tail = cfg.get("anchor_tail")
+    if tail:
+        parts = [r"(?:&|and)" if w == "&" else r"[34]G" if re.fullmatch(r"[34]G", w) else re.escape(w)
+                 for w in re.findall(r"\w+|&", tail)]
+        rx += r"(?:[\s,;:\-]+" + r"\s*".join(parts) + ")?"
+    return re.compile(rx + r"\.?", re.IGNORECASE)
+
+
+_WORD_RX = lambda w: re.compile(rf"(?<![0-9A-Za-z]){re.escape(w)}(?![0-9A-Za-z])")
+
+
+def replace_template_words(doc, stop_after=None) -> list:
+    """
+    The active report type's 'replace_words' (2G-4G: '3G' -> '4G') in the report text, up to the paragraph
+    stop_after (the anchor; what follows is replaced by the template anyway). Returns the changes.
+    """
+    t = config.TEMPLATES[active_template()]
+    words = t.get("replace_words", {})
+    changes = []
+    fix = t.get("covered_by")
+    if fix:  # 'The area is covered by 1 site (2G)' -> '... (2G – 4G)' (the number of sites is kept)
+        rx = re.compile(rf"{_flex_regex(fix['phrase'])}[^().]{{0,40}}?(\(\s*{re.escape(fix['old'])}\s*\))")
+        for p, t_nodes, text in list(_doc_paragraphs(doc)):
+            for m in reversed(list(rx.finditer(text))):
+                _replace_span(t_nodes, m.start(1), m.end(1), fix["new"])
+                changes.append(f"«{m.group(0)}» → «{m.group(0)[:m.start(1) - m.start()]}{fix['new']}»")
+    if not words:
+        return changes
+    for p, t_nodes, text in list(_doc_paragraphs(doc)):
+        for old, new in words.items():
+            hits = list(_WORD_RX(old).finditer(text))
+            for m in reversed(hits):
+                _replace_span(t_nodes, m.start(), m.end(), new)
+            if hits:
+                changes.append(f"'{old}' → '{new}' ×{len(hits)}: «{text.strip()[:110]}»")
+                text = "".join(t.text or "" for t in t_nodes)
+        if stop_after is not None and p is stop_after:
+            break
+    return changes
+
+
+def detect_template(kpi_path: str):
+    """
+    (report type, '4G' count) of a KPI report: TEMPLATE_DETECT 'template' (2G-4G) when its word is written
+    at least min_count times in the report, else the default (2G-3G). (None, 0) if the file can't be read.
+    """
+    det = config.TEMPLATE_DETECT
+    try:
+        text = "\n".join(t for _, _, t in _doc_paragraphs(Document(kpi_path)))
+    except Exception:
+        return None, 0
+    n = len(_WORD_RX(det["word"]).findall(text))
+    return (det["template"] if n >= det["min_count"] else config.TEMPLATE_DEFAULT), n
+
+
+def pick_template(kpi_path=None, dt_path=None):
+    """(report type, why): from the KPI report ('4G' count), else from the Drive Test file's layout."""
+    if kpi_path:
+        name, n = detect_template(kpi_path)
+        if name:
+            return name, f"'{config.TEMPLATE_DETECT['word']}' written {n} time(s) in {os.path.basename(kpi_path)}"
+    if dt_path:
+        name, _ = dt_template_of(dt_path)
+        if name:
+            return name, f"the Drive Test file {os.path.basename(dt_path)} has the {name} layout"
+    return config.TEMPLATE_DEFAULT, "default (nothing to detect it from)"
+
+
+def template_file_for(word_path: str, name: str) -> str:
+    """The report type's Word template: its 'template_file' in the same folder as word_path (else word_path)."""
+    folder = os.path.dirname(os.path.abspath(word_path)) if word_path else ""
+    candidate = os.path.join(folder, config.TEMPLATES[name]["template_file"]) if folder else ""
+    return candidate if candidate and os.path.isfile(candidate) else word_path
+
+
 def find_anchor_paragraph(doc):
     """Returns (body-level paragraph element, end offset of the phrase in its text) or None."""
-    rx = _phrase_regex(config.PREVIOUS_REPORT["anchor_phrase"])
+    rx = _anchor_regex()
     for el in doc.element.body.iterchildren(qn("w:p")):
         m = rx.search(_para_text(el))
         if m:
@@ -1998,8 +2422,10 @@ def merge_into_previous_report(prev_path: str, output_path: str, filled_template
             body.remove(el)
     _drop_unused_rels(doc)
 
-    # 2. Increment year ordinals in what is left of last year's text (body + headers/footers)
+    # 2. Increment year ordinals in what is left of last year's text (body + headers/footers);
+    #    2G-4G reports: '3G' -> '4G' in it
     text_changes = apply_text_ordinals(find_text_ordinals(doc, target_idx=target_idx))
+    text_changes += replace_template_words(doc)
 
     # 3. Insert the filled template's content right after the phrase
     src_children = [el for el in filled_template.element.body.iterchildren() if el.tag != qn("w:sectPr")]
@@ -3359,7 +3785,7 @@ def _kmz_output_name(src_kmz: str) -> str:
 
 
 def generate_year(job: str, year: dict, kpi_src, final_src, kmz_src, word_path: str,
-                  parent_root=None, progress=None, deliveries=None) -> dict:
+                  parent_root=None, progress=None, deliveries=None, template=None) -> dict:
     """
     Makes one report year into 'Edited - السنة X': KPI report (from kpi_src + this year's Weekly/DT data),
     final report (from final_src), and - if kmz_src - the .txt + EDITED .kmz with this year's drive test.
@@ -3371,6 +3797,10 @@ def generate_year(job: str, year: dict, kpi_src, final_src, kmz_src, word_path: 
     res = {"idx": idx, "kpi": None, "final": None, "kmz": None, "txt": None, "png": None,
            "problems": [], "notes": [], "warnings": [], "period_warnings": [], "delivery": None}
     year_dir = output_dir(job, create=True, ordinal_idx=idx)
+    name, why = (template, "chosen") if template else pick_template(kpi_src, year["dt"])
+    set_template(name)
+    word_path = template_file_for(word_path, name)
+    res["notes"].append(f"Report type {name} ({why}) - template {os.path.basename(word_path)}")
     dt_sheets = _sheet_choice(year["dt"], "DT_CONFIG")
 
     if kpi_src:
@@ -4109,10 +4539,7 @@ class TelecomReportGUI:
             self.word_var.set(last_template)
 
         self.weekly_sheet_var = tk.StringVar(value=config.WEEKLY_CONFIG["sheet_name"])
-        self.dt_sheet_vars = {
-            key: tk.StringVar(value=default_name)
-            for key, default_name in config.DT_CONFIG["sheets"].items()
-        }
+        self.dt_sheet_vars, self.dt_combos = {}, {}
 
         pad = {"padx": 8, "pady": 4}
 
@@ -4181,28 +4608,30 @@ class TelecomReportGUI:
         tk.Label(year_row, text="applies to both reports' file names and the year words inside them",
                  fg="#555555", font=("Segoe UI", 8)).pack(side="left")
 
+        # Report type: 2G-3G or 2G-4G (own Weekly / DT settings + Word template) - automatic from the KPI report
+        self.AUTO_TEMPLATE = "Auto (from the KPI report)"
+        type_row = tk.Frame(file_frame)
+        type_row.grid(row=6, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
+        tk.Label(type_row, text="Report type (template):", font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.template_var = tk.StringVar(value=self.AUTO_TEMPLATE)
+        template_combo = ttk.Combobox(type_row, textvariable=self.template_var, state="readonly", width=24,
+                                      values=[self.AUTO_TEMPLATE] + list(config.TEMPLATES))
+        template_combo.pack(side="left", padx=8)
+        template_combo.bind("<<ComboboxSelected>>", lambda e: self.update_template())
+        self.template_label = tk.Label(type_row, text=f"{active_template()} (default)", fg="#555555",
+                                       font=("Segoe UI", 8), justify="left", anchor="w", wraplength=520)
+        self.template_label.pack(side="left")
+
         sheet_frame = tk.LabelFrame(body, text="Step 2: Target Excel Sheets", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
         sheet_frame.pack(fill="x", padx=14, pady=4)
 
-        tk.Label(sheet_frame, text="Weekly OSS (12 Charts):", font=("Segoe UI", 9, "bold"), fg="#0F5C7E").grid(row=0, column=0, sticky="w", **pad)
+        self.weekly_chart_label = tk.Label(sheet_frame, text="", font=("Segoe UI", 9, "bold"), fg="#0F5C7E")
+        self.weekly_chart_label.grid(row=0, column=0, sticky="w", **pad)
         self.weekly_combo = ttk.Combobox(sheet_frame, textvariable=self.weekly_sheet_var, width=44, state="readonly")
         self.weekly_combo.grid(row=0, column=1, sticky="w", **pad)
-
-        dt_labels = [
-            ("cdr_cbr",    "DT - CDR & CBR Sheet:"),
-            ("rx_2g",      "DT - 2G Rx Level Sheet:"),
-            ("rx_3g",      "DT - 3G Rx Level Sheet:"),
-            ("data_exp",   "DT - Data Export Sheet:"),
-            ("setup_time", "DT - Session Setup Time Sheet:"),
-            ("polqa",      "DT - POLQA Voice Sheet:")
-        ]
-
-        self.dt_combos = {}
-        for idx, (key, label_text) in enumerate(dt_labels, start=1):
-            tk.Label(sheet_frame, text=label_text, font=("Segoe UI", 9)).grid(row=idx, column=0, sticky="w", **pad)
-            cb = ttk.Combobox(sheet_frame, textvariable=self.dt_sheet_vars[key], width=44, state="readonly")
-            cb.grid(row=idx, column=1, sticky="w", **pad)
-            self.dt_combos[key] = cb
+        self.sheet_frame = sheet_frame
+        self._dt_row_widgets = []
+        self._build_dt_rows()
 
         preview_frame = tk.LabelFrame(body, text="Step 3: Live Extracted Metrics & Column Match Warnings", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
         preview_frame.pack(fill="x", padx=14, pady=4)
@@ -4505,6 +4934,9 @@ class TelecomReportGUI:
             self.status_label.config(text=text, fg="#0F5C7E")
             self.root.update_idletasks()
 
+        template = self._template_choice()
+        set_template(template or pick_template(plan["kpi"], plan["years"][0]["dt"] if plan["years"] else None)[0])
+
         def checks():  # every year's files, before anything is generated
             return [c for y in plan["years"]
                     for c in match_checks(y["weekly"], None, y["dt"], None, ge=bool(plan["kmz"]))]
@@ -4520,7 +4952,7 @@ class TelecomReportGUI:
             label = f"السنة {ordinals[y['idx']]}"
             try:
                 r = generate_year(plan["folder"], y, kpi, final, kmz, word_path, self.root, progress,
-                                  deliveries=deliveries)
+                                  deliveries=deliveries, template=template)
             except PermissionError as e:
                 sections.append({"title": f"✗  {label}", "state": "fail", "items": [
                     ("problem", "A file is open in Word / Google Earth - close it and try again."), ("note", str(e))]})
@@ -4846,12 +5278,74 @@ class TelecomReportGUI:
         except Exception as e:
             messagebox.showerror("File Read Error", f"Could not read sheets:\n{e}")
             return
+        self.try_find_previous_report(path)  # last year's KPI report decides the report type (2G-3G / 2G-4G)
         if dt_path and self.load_dt_file(dt_path):
             self.dt_autofill_label.config(text="✓ Downloaded", fg="green")
         else:
             self.try_autofill_dt(path)
-        self.try_find_previous_report(path)
         self.try_find_final_report(path)
+
+    # ---------- Report type (2G-3G / 2G-4G) ----------
+    def _build_dt_rows(self):
+        """Step 2: one sheet selector per DT sheet of the active report type."""
+        for w in self._dt_row_widgets:
+            w.destroy()
+        self._dt_row_widgets = []
+        pad = {"padx": 8, "pady": 4}
+        cfg = config.DT_CONFIG
+        self.weekly_chart_label.config(text=f"Weekly OSS ({len(config.WEEKLY_CONFIG['charts'])} Charts):")
+        old = {k: v.get() for k, v in self.dt_sheet_vars.items()}
+        self.dt_sheet_vars, self.dt_combos = {}, {}
+        for idx, (key, default_name) in enumerate(cfg["sheets"].items(), start=1):
+            self.dt_sheet_vars[key] = tk.StringVar(value=old.get(key, default_name))
+            lbl = tk.Label(self.sheet_frame, text=cfg.get("sheet_labels", {}).get(key, f"DT - {key}:"),
+                           font=("Segoe UI", 9))
+            lbl.grid(row=idx, column=0, sticky="w", **pad)
+            cb = ttk.Combobox(self.sheet_frame, textvariable=self.dt_sheet_vars[key], width=44, state="readonly")
+            cb.grid(row=idx, column=1, sticky="w", **pad)
+            self.dt_combos[key] = cb
+            self._dt_row_widgets += [lbl, cb]
+
+    def _template_choice(self):
+        """None = automatic, else the report type chosen in the selector."""
+        choice = self.template_var.get()
+        return choice if choice in config.TEMPLATES else None
+
+    def update_template(self, dt_path=None, reload=True) -> bool:
+        """
+        Sets the report type (chosen, else from the KPI report's '4G' count, else from the DT file layout):
+        its Weekly / DT settings, its Word template (same folder) and the Step 2 sheet selectors.
+        reload: re-reads the loaded Drive Test file when the type changed. Returns True if the type changed.
+        """
+        choice = self._template_choice()
+        if choice:
+            name, why = choice, "chosen by you"
+        else:
+            kpi = self.prev_report["path"] if self.prev_report else None
+            dt = dt_path or self.dt_var.get().strip()
+            name, why = pick_template(kpi, dt if dt and os.path.isfile(dt) else None)
+            why = f"auto-selected: {why}"
+        changed = set_template(name)
+        word = self.word_var.get().strip()
+        new_word = template_file_for(word, name) if word else word
+        note, color = "", ("green" if choice is None else "#0F5C7E")
+        if new_word != word:
+            self.word_var.set(new_word)
+            note = f"\n→ Word template switched to {os.path.basename(new_word)}"
+        elif word and os.path.basename(word).lower() != config.TEMPLATES[name]["template_file"].lower():
+            note = (f"\n⚠ {config.TEMPLATES[name]['template_file']} was not found next to the Word template - "
+                    f"select it in Step 1")
+            color = "#B25900"
+        self.template_label.config(text=f"{name}  ({why}){note}", fg=color)
+        if changed:
+            self._build_dt_rows()
+            sheets = list(self.weekly_combo["values"] or [])
+            if sheets:
+                self.weekly_sheet_var.set(match_sheet(sheets, "WEEKLY_CONFIG", "sheet_name")[0])
+            dt = self.dt_var.get().strip()
+            if reload and dt and os.path.isfile(dt):
+                self.load_dt_file(dt, decide=False)
+        return changed
 
     # ---------- Year ordinal (Auto / manual) ----------
     def _target_idx(self):
@@ -4885,6 +5379,7 @@ class TelecomReportGUI:
         weekly = self.weekly_var.get().strip()
         if weekly and os.path.isfile(weekly):
             self.try_find_previous_report(weekly)
+            self.update_template()
             self.try_find_final_report(weekly)
 
     # ---------- Final committee report (تقرير نهائى) ----------
@@ -5048,6 +5543,7 @@ class TelecomReportGUI:
             msg += "\n     (No year ordinal found inside the report text)"
         needs_check = note or any(not h["new"] for h in text_hits)
         self.prev_report_label.config(fg="#B25900" if needs_check else "green", text=msg)
+        self.update_template(reload=False)
 
     def try_autofill_dt(self, weekly_path: str):
         """Searches the Weekly file's folder for the Drive Test file and loads it if it validates."""
@@ -5078,12 +5574,14 @@ class TelecomReportGUI:
         self.dt_autofill_label.config(text="")
         self.load_dt_file(path)
 
-    def load_dt_file(self, path: str) -> bool:
+    def load_dt_file(self, path: str, decide=True) -> bool:
         """Loads a Drive Test file into the UI and live-previews its metrics. Returns True on success."""
         try:
             xls = excel_file(path)
             sheets = xls.sheet_names
             self.dt_var.set(path)
+            if decide:
+                self.update_template(dt_path=path, reload=False)
             for key, cb in self.dt_combos.items():
                 cb["values"] = sheets
                 matched = match_sheet(sheets, "DT_CONFIG", key)[0]
@@ -5093,16 +5591,13 @@ class TelecomReportGUI:
             warnings_list = []
             metrics = extract_dt_metrics(path, selected_sheets, warnings_list, parent_root=self.root)
 
-            preview_str = (
-                f"• Call Attempts: {metrics['{{DT_ATTEMPTS}}']}   |   Blocks: {metrics['{{DT_BLOCKS}}']} ({metrics['{{DT_BLOCKS_%}}']})   |   Drops: {metrics['{{DT_DROPS}}']} ({metrics['{{DT_DROPS_%}}']})\n"
-                f"• 2G Signal Avg: {metrics['{{DT_SIGNAL_AVG_2G}}']} dBm (Total: {metrics['{{DT_TOTAL_SAMPLES_2G}}']}, Bad < -90dBm: {metrics['{{DT_BAD_SAMPLES_2G}}']})\n"
-                f"• 3G Signal Avg: {metrics['{{DT_SIGNAL_AVG_3G}}']} dBm (Total: {metrics['{{DT_TOTAL_SAMPLES_3G}}']}, Bad < -90dBm: {metrics['{{DT_BAD_SAMPLES_3G}}']})\n"
-                f"• Data Session Block Rate: {metrics['{{DT_SESSION_BLOCK_%}}']}   |   Session Setup Avg: {metrics['{{DT_SESSION_SETUP_TIME_AVG}}']}s\n"
-                f"• POLQA Voice Samples < 2.8 MOS: {metrics['{{DT_VOICE_SAMPLES_BELOW_2.8_%}}']}"
-            )
+            for key, sheet in selected_sheets.items():  # the 2G-4G reader may have used another sheet
+                if self.dt_sheet_vars[key].get() != sheet:
+                    self.dt_sheet_vars[key].set(sheet)
+            preview_str = describe_dt_metrics(metrics)
             if warnings_list:
                 unique_warnings = list(dict.fromkeys(warnings_list))
-                preview_str += "\n\n⚠ GUESSED COLUMNS (you confirm them when you generate):\n" + "\n".join(f"  - {w}" for w in unique_warnings)
+                preview_str += "\n\n⚠ PLEASE CHECK (guessed columns / sheets - you confirm them when you generate):\n" + "\n".join(f"  - {w}" for w in unique_warnings)
 
             self.preview_text.config(state="normal")
             self.preview_text.delete("1.0", tk.END)
@@ -5174,7 +5669,8 @@ class TelecomReportGUI:
         warnings_list = []
 
         try:
-            self.status_label.config(text="Generating 12 styled OSS charts...", fg="#0F5C7E")
+            self.status_label.config(text=f"Generating {len(config.WEEKLY_CONFIG['charts'])} styled OSS charts "
+                                          f"({active_template()})...", fg="#0F5C7E")
             self.root.update_idletasks()
             image_map = generate_weekly_charts(weekly_path, selected_weekly_sheet, warnings_list, parent_root=self.root)
 
