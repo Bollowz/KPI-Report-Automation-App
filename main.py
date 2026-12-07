@@ -3371,9 +3371,14 @@ def excel_details(path: str) -> dict:
         sheet = _find_sheet_strict(xls.sheet_names, sheet_names_for("DT_CONFIG", "rx_2g")) or xls.sheet_names[0]
         kind, values, pick = "dt", _date_column(xls, sheet, config.GOOGLE_EARTH["columns"]["gps_date"]), "mode"
     else:
-        weekly_sheet = _find_sheet_strict(xls.sheet_names, sheet_names_for("WEEKLY_CONFIG", "sheet_name"))
+        weekly_sheet, cfg = None, None
+        for t in config.TEMPLATES.values():  # any report type's Weekly sheet (2G-3G: '2G-3G Data', 2G-4G: '2G-3G')
+            weekly_sheet = _find_sheet_strict(xls.sheet_names, sheet_names_for(t["weekly"], "sheet_name"))
+            if weekly_sheet:
+                cfg = getattr(config, t["weekly"])
+                break
         if weekly_sheet:
-            kind, values, pick = "weekly", _date_column(xls, weekly_sheet, config.WEEKLY_CONFIG["date_col"]), "max"
+            kind, values, pick = "weekly", _date_column(xls, weekly_sheet, cfg["date_col"]), "max"
         else:
             kind, values, pick = None, None, "mode"
             for sheet in xls.sheet_names:
