@@ -7,11 +7,12 @@ import datetime
 import difflib
 import json
 import hashlib
+import math
 import shutil
 import tempfile
 import traceback
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import colorchooser, filedialog, messagebox, ttk
 
 import numpy as np
 import pandas as pd
@@ -19,7 +20,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
-from docx import Document
+from docx import Document as _DocxDocument
+from docx.opc.exceptions import PackageNotFoundError
 from docx.shared import Inches
 from docx.oxml.ns import qn
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
@@ -27,6 +29,47 @@ from docx.opc.constants import RELATIONSHIP_TYPE as RT
 import config
 import google_earth
 import outlook_mail
+
+
+def _read_shared(path: str) -> bytes:
+    """Reads a file that another program (Word) holds open - with every share flag, like Explorer's copy does."""
+    import win32file
+    handle = win32file.CreateFile(path, win32file.GENERIC_READ,
+                                  win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE | win32file.FILE_SHARE_DELETE,
+                                  None, win32file.OPEN_EXISTING, 0, None)
+    try:
+        chunks = []
+        while True:
+            _, data = win32file.ReadFile(handle, 1 << 20)
+            if not data:
+                return b"".join(chunks)
+            chunks.append(data)
+    finally:
+        handle.Close()
+
+
+def Document(docx=None):
+    """python-docx Document(), but a .docx that is open in Word (locked) is still read instead of failing."""
+    if not isinstance(docx, str) or not os.path.isfile(docx):
+        return _DocxDocument(docx)
+    try:
+        return _DocxDocument(docx)
+    except (PermissionError, PackageNotFoundError):
+        try:
+            return _DocxDocument(io.BytesIO(_read_shared(docx)))
+        except Exception:
+            raise PermissionError(f"Could not open '{os.path.basename(docx)}' - is it open in Word?")
+
+
+def excel_file(path: str) -> pd.ExcelFile:
+    """pd.ExcelFile(), but a workbook that is open in Excel (locked) is still read instead of failing."""
+    try:
+        return pd.ExcelFile(path)
+    except PermissionError:
+        try:
+            return pd.ExcelFile(io.BytesIO(_read_shared(path)))
+        except Exception:
+            raise PermissionError(f"Could not open '{os.path.basename(path)}' - is it open in Excel?")
 
 
 class ReportAutomationError(Exception):
@@ -466,7 +509,7 @@ def generate_weekly_charts(weekly_path: str, selected_sheet: str, warnings_list:
     style = config.CHART_STYLE
     file_label = os.path.basename(weekly_path)
 
-    xls = pd.ExcelFile(weekly_path)
+    xls = excel_file(weekly_path)
     if selected_sheet not in xls.sheet_names:
         raise ReportAutomationError(f"[{file_label}] Selected sheet '{selected_sheet}' not found.")
 
@@ -613,7 +656,7 @@ def extract_dt_metrics(dt_path: str, selected_sheets: dict, warnings_list: list,
     thresh = cfg["thresholds"]
     file_label = os.path.basename(dt_path)
 
-    xls = pd.ExcelFile(dt_path)
+    xls = excel_file(dt_path)
     for key, s_name in selected_sheets.items():
         if s_name not in xls.sheet_names:
             raise ReportAutomationError(f"[{file_label}] Selected sheet '{s_name}' not found.")
@@ -768,7 +811,7 @@ def extract_2g_points(dt_path: str, sheet_name: str, warnings_list: list, parent
     Returns a clean DataFrame (rows without valid coordinates removed), keeping the original column names.
     """
     file_label = os.path.basename(dt_path)
-    df = pd.read_excel(dt_path, sheet_name=sheet_name)
+    df = pd.read_excel(excel_file(dt_path), sheet_name=sheet_name)
     items = dict(config.GOOGLE_EARTH["columns"])
     items["rx_2g_val"] = config.DT_CONFIG["columns"]["rx_2g_val"]
     cmap = resolve_columns(df, items, sheet_name, file_label, warnings_list, parent_root, "GOOGLE_EARTH")
@@ -839,6 +882,314 @@ def points_to_records(points_df: pd.DataFrame) -> list:
          "time": r[cmap["gps_time"]], "date": r[cmap["gps_date"]]}
         for _, r in points_df.iterrows()
     ]
+
+
+# ==========================================
+# CUSTOM MAP (Step 4 window): any KMZ + any sheet 'Time, Date, Latitude, Longitude, <metric>'
+# ==========================================
+POINT_FIELDS = [("time", "Time"), ("date", "Date"), ("lat", "Latitude"), ("lon", "Longitude"), ("metric", "Metric")]
+
+
+EVENTS_METRIC = "★ Combined events"  # the metric choice that merges one-event-per-row text columns
+
+
+def read_point_sheet(path, sheet: str) -> pd.DataFrame:
+    """
+    The sheet with its header row (row 1, or row 2 when row 1 is mostly empty). Column names are strings.
+    path: a file path (read even if open in Excel) or an open pd.ExcelFile.
+    """
+    xls = excel_file(path) if isinstance(path, str) else path
+    df = pd.read_excel(xls, sheet_name=sheet)
+    named = [c for c in df.columns if not str(c).startswith("Unnamed")]
+    if len(named) < 2 and len(df) > 1:
+        df = pd.read_excel(xls, sheet_name=sheet, header=1)
+    df.columns = [str(c) for c in df.columns]
+    return df
+
+
+def find_event_columns(df: pd.DataFrame, exclude=()) -> list:
+    """
+    Text columns that each mark an event, one event per row - e.g. 'Call Attempt, Call Setup, Call Established,
+    Call End' or 'HTTP Start, HTTP End, HTTP Uplink Start, HTTP Uplink End'. [] if the sheet is not like that.
+    """
+    cand = []
+    for c in df.columns:
+        if c in exclude or c.startswith("Unnamed"):
+            continue
+        filled = df[c].dropna()
+        filled = filled[filled.astype(str).str.strip() != ""]
+        if len(filled) and pd.to_numeric(filled, errors="coerce").notna().mean() < 0.5:
+            cand.append(c)
+    if len(cand) < 2:
+        return []
+    filled = df[cand].notna() & (df[cand].astype(str).apply(lambda s: s.str.strip()) != "")
+    per_row = filled.sum(axis=1)
+    rows = int((per_row > 0).sum())
+    return cand if rows and (per_row > 1).sum() <= 0.02 * rows else []
+
+
+def combined_events(df: pd.DataFrame, event_cols: list) -> pd.Series:
+    """One text column from the event columns: the filled cell's text (its column name if the cell is a number)."""
+    def pick(row):
+        for c in event_cols:
+            v = row[c]
+            if pd.notna(v) and str(v).strip():
+                return c if pd.api.types.is_number(v) else str(v).strip()
+        return None
+    return df[event_cols].apply(pick, axis=1)
+
+
+def looks_like_dbm(values) -> bool:
+    """All numbers between -140 and -10: a signal level (RxLev / RSCP / RSRP) even without '(dBm)' in the name."""
+    vals = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return len(vals) >= 5 and all(-140 <= v <= -10 for v in vals)
+
+
+def guess_point_columns(df: pd.DataFrame) -> dict:
+    """
+    {time, date, lat, lon, metric: column name} - by name (Step 4 aliases), else by position
+    (the sheets are 'Time, Date, Latitude, Longitude, <metric>'). Metric = the 5th column when it holds numbers,
+    else the combined event columns (+ 'events': [...]), else the first other mostly-numeric column.
+    """
+    cols = [c for c in df.columns if not c.startswith("Unnamed")]
+    aliases = config.GOOGLE_EARTH["columns"]
+    out, used = {}, set()
+    for i, (key, alias_key) in enumerate((("time", "gps_time"), ("date", "gps_date"), ("lat", "gps_lat"),
+                                          ("lon", "gps_lon"))):
+        free = [c for c in cols if c not in used]
+        hit = _match_exact(aliases[alias_key], free)
+        name = free[hit[0]] if hit else (cols[i] if i < len(cols) and cols[i] not in used else None)
+        if name:
+            out[key] = name
+            used.add(name)
+    rest = [c for c in cols if c not in used]
+    numeric = [c for c in rest if pd.to_numeric(df[c], errors="coerce").notna().mean() > 0.5]
+    events = find_event_columns(df, used)
+    if len(cols) > 4 and cols[4] in rest and (cols[4] in numeric or not events):
+        out["metric"] = cols[4]
+    elif events:
+        out["metric"], out["events"] = EVENTS_METRIC, events
+    elif numeric:
+        out["metric"] = numeric[0]
+    if events:
+        out["events"] = events
+    return out
+
+
+def metric_unit(metric: str, values=None) -> str:
+    """
+    'RxLevSub (dBm) - .Server' -> 'dBm', 'Call_Setup_Time_sec' -> 'sec'; no unit in the name but every value
+    between -140 and -10 -> 'dBm' (a signal level); else ''.
+    """
+    if metric == EVENTS_METRIC:
+        return ""
+    m = re.search(r"\(([^()]{1,12})\)", metric)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"[_\s](sec|ms|dbm|kbps|mbps|%)$", metric, re.IGNORECASE)
+    if m:
+        return m.group(1)
+    return "dBm" if values is not None and looks_like_dbm(values) else ""
+
+
+def custom_point_records(df: pd.DataFrame, cols: dict) -> tuple:
+    """
+    Points with valid coordinates: [{lat, lon, time, date, value}] (value None if not a number; the event
+    text for the combined event columns, cols['events']), plus the number of rows dropped for bad coordinates.
+    """
+    lat = pd.to_numeric(df[cols["lat"]], errors="coerce")
+    lon = pd.to_numeric(df[cols["lon"]], errors="coerce")
+    rank = pd.Series(0, index=df.index)
+    if cols["metric"] == EVENTS_METRIC:
+        event_cols = cols.get("events") or []
+        val = combined_events(df, event_cols)
+        if event_cols:  # the event's column position: lists the events in the sheet's column order
+            rank = pd.Series(df[event_cols].notna().to_numpy().argmax(axis=1), index=df.index)
+    else:
+        val = pd.to_numeric(df[cols["metric"]], errors="coerce")
+    valid = lat.between(-90, 90) & lon.between(-180, 180) & ~((lat == 0) & (lon == 0))
+    times = df[cols["time"]].map(_fmt_time) if cols.get("time") else pd.Series("", index=df.index)
+    dates = df[cols["date"]].map(_fmt_date) if cols.get("date") else pd.Series("", index=df.index)
+    records = [{"lat": float(lat[i]), "lon": float(lon[i]), "time": times[i], "date": dates[i],
+                "value": None if val[i] is None or (not isinstance(val[i], str) and pd.isna(val[i]))
+                else (val[i] if isinstance(val[i], str) else float(val[i])), "row": i, "rank": int(rank[i])}
+               for i in df.index[valid]]
+    return records, int((~valid).sum())
+
+
+def by_event_order(points: list) -> list:
+    """The points sorted by their event's column (stable): events then list in the sheet's column order."""
+    return sorted(points, key=lambda p: p.get("rank", 0))
+
+
+EVENT_COLORS = ["#0070C0", "#FFC000", "#00B050", "#FF0000", "#7030A0", "#00B0F0", "#FF66CC", "#996633"]
+
+
+def value_stats(points: list, unit: str = "") -> dict:
+    """{points, with_value, avg, power_avg (dBm only: mean of mW, back to dBm), min, max} - None if no value."""
+    vals = [p["value"] for p in points if isinstance(p["value"], (int, float))]
+    out = {"points": len(points), "with_value": len(vals), "avg": None, "power_avg": None, "min": None, "max": None,
+           "events": {}}
+    for p in by_event_order(points):
+        if isinstance(p["value"], str):
+            out["events"][p["value"]] = out["events"].get(p["value"], 0) + 1
+    if vals:
+        out.update(avg=sum(vals) / len(vals), min=min(vals), max=max(vals))
+        if unit.lower() == "dbm":
+            out["power_avg"] = 10 * math.log10(sum(10 ** (v / 10) for v in vals) / len(vals))
+    return out
+
+
+def describe_stats(label: str, st: dict, unit: str = "", power: bool = True) -> str:
+    """'Inside: 162 points, average -71.40 dBm (power average -69.80)' / 'Inside: 102 events (Call Setup 25, ...)'."""
+    if st.get("events"):
+        return f"{label}: {st['points']} events (" + ", ".join(f"{k} {n}" for k, n in st["events"].items()) + ")"
+    text = f"{label}: {st['points']} points"
+    if st["avg"] is not None:
+        text += f", average {st['avg']:.2f} {unit}".rstrip()
+        if power and st["power_avg"] is not None:
+            text += f" (power average {st['power_avg']:.2f})"
+    elif st["points"]:
+        text += ", no values"
+    return text
+
+
+def write_area_excel(path: str, df: pd.DataFrame, records: list, inside: list, info: dict,
+                     ranges=None) -> None:
+    """
+    '<name> - inside-outside.xlsx': Summary, All points (the sheet's columns + 'Area'), Inside, Outside.
+    info: {area, excel, sheet, metric, unit, events (event columns, for the combined events)}.
+    ranges: [(lo, hi, color)] (or [(event, None, color)]) for a count per range / event, or None.
+    """
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    unit = info["unit"]
+    data = df[[c for c in df.columns if not (c.startswith("Unnamed") and df[c].isna().all())]].copy()
+    area = pd.Series("No coordinates", index=data.index, dtype=object)
+    for p, ins in zip(records, inside):
+        area[p["row"]] = "Inside" if ins else "Outside"
+    categorical = info["metric"] == EVENTS_METRIC
+    if categorical:
+        data.insert(len(data.columns), "Event", combined_events(df, info.get("events") or []))
+    data.insert(len(data.columns), "Area", area)
+    groups = [("Inside", [p for p, i in zip(records, inside) if i]),
+              ("Outside", [p for p, i in zip(records, inside) if not i]), ("All points", records)]
+
+    metric_text = (f"Combined events: {', '.join(info.get('events') or [])}" if categorical else info["metric"])
+    summary = [["Area", info["area"]], ["Drive Test file", os.path.basename(info["excel"])],
+               ["Sheet", info["sheet"]], ["Metric", metric_text], []]
+    if categorical:
+        summary.append(["Group", "Events"])
+    else:
+        summary.append(["Group", "Points", "With a value", f"Average {unit}".strip(), "Min", "Max"]
+                       + (["Power average (dBm)"] if unit.lower() == "dbm" else []))
+    header_rows = [6]
+    for label, ps in groups:
+        st = value_stats(ps, unit)
+        rnd = lambda v: None if v is None else round(v, 2)
+        if categorical:
+            summary.append([label, st["points"]])
+            continue
+        summary.append([label, st["points"], st["with_value"], rnd(st["avg"]), rnd(st["min"]), rnd(st["max"])]
+                       + ([rnd(st["power_avg"])] if unit.lower() == "dbm" else []))
+    if ranges:
+        summary += [[], ["Event" if categorical else "Range", "Inside", "Inside %", "Outside", "Outside %",
+                         "All", "All %"]]
+        header_rows.append(len(summary))
+        split = [classify_points(ps, ranges)[0] for _, ps in groups]
+        for k, (lo, hi, _) in enumerate(ranges):
+            row = [range_label(lo, hi, unit)]
+            for (_, ps), g in zip(groups, split):
+                with_val = sum(1 for p in ps if p["value"] is not None)
+                row += [len(g[k]), round(100 * len(g[k]) / with_val, 1) if with_val else None]
+            summary.append(row)
+
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        pd.DataFrame(summary).to_excel(xw, sheet_name="Summary", header=False, index=False)
+        data.to_excel(xw, sheet_name="All points", index=False)
+        data[data["Area"] == "Inside"].to_excel(xw, sheet_name="Inside", index=False)
+        data[data["Area"] == "Outside"].to_excel(xw, sheet_name="Outside", index=False)
+        bold, fill = Font(bold=True), PatternFill("solid", fgColor="DDEBF7")
+        for ws in xw.book.worksheets:
+            for col in ws.columns:
+                width = max(len(str(c.value)) if c.value is not None else 0 for c in col)
+                ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(width + 2, 10), 60)
+            if ws.title == "Summary":
+                for r in range(1, 5):
+                    ws.cell(r, 1).font = bold
+                for r in header_rows:
+                    for c in ws[r]:
+                        if c.value is not None:
+                            c.font, c.fill = bold, fill
+                ws.cell(7, 1).fill = PatternFill("solid", fgColor="E2EFDA")
+            else:
+                ws.freeze_panes = "A2"
+                for c in ws[1]:
+                    c.font, c.fill = bold, fill
+                    c.alignment = Alignment(horizontal="center")
+
+
+def range_label(lo, hi, unit: str = "") -> str:
+    """'≥ -75 dBm', '-85 to -75 dBm', '< -100 dBm', 'All values'; an event name (text) as it is."""
+    if isinstance(lo, str):
+        return lo
+    u = f" {unit}" if unit else ""
+    if lo is not None and hi is not None:
+        return f"{lo:g} to {hi:g}{u}"
+    if lo is not None:
+        return f"≥ {lo:g}{u}"
+    if hi is not None:
+        return f"< {hi:g}{u}"
+    return "All values"
+
+
+def classify_points(records: list, ranges: list) -> tuple:
+    """
+    ranges: [(lo or None, hi or None, color)] - a value belongs to the FIRST range with lo <= value < hi.
+    An event range is (event name, None, color): the value must be that name.
+    Returns (one point list per range, points outside every range, points without a value).
+    """
+    groups, outside, no_value = [[] for _ in ranges], [], []
+    for p in records:
+        v = p["value"]
+        if v is None:
+            no_value.append(p)
+            continue
+        for i, (lo, hi, _) in enumerate(ranges):
+            if isinstance(lo, str) or isinstance(v, str):
+                if v == lo:
+                    groups[i].append(p)
+                    break
+            elif (lo is None or v >= lo) and (hi is None or v < hi):
+                groups[i].append(p)
+                break
+        else:
+            outside.append(p)
+    return groups, outside, no_value
+
+
+def default_ranges(metric: str, values: list, quartiles: bool = False) -> tuple:
+    """
+    (preset name, [[lo, hi, color]]) for a metric: last used ones, else a config preset (a dBm preset also when
+    the values look like dBm), else quartiles. Events: one row per event name, last used colors kept.
+    """
+    saved = load_user_settings().get("custom_map_ranges", {}).get(metric)
+    if metric == EVENTS_METRIC or any(isinstance(v, str) for v in values):
+        cats = list(dict.fromkeys(v for v in values if isinstance(v, str)))
+        old = {r[0]: r[2] for r in (saved or []) if isinstance(r[0], str)}
+        return "Events", [[c, None, old.get(c, EVENT_COLORS[i % len(EVENT_COLORS)])] for i, c in enumerate(cats)]
+    if saved and not quartiles:
+        return "Last used", [list(r) for r in saved]
+    low = metric.lower() + (" dbm" if looks_like_dbm(values) else "")
+    for preset in ([] if quartiles else config.GOOGLE_EARTH.get("custom_map_presets", [])):
+        if any(k in low for k in preset["keywords"]):
+            return preset["name"], [list(r) for r in preset["ranges"]]
+    vals = sorted(v for v in values if v is not None)
+    if len(vals) < 4:
+        return "", [[None, None, "#00B050"]]
+    q = [round(vals[int(len(vals) * f)], 2) for f in (0.25, 0.5, 0.75)]
+    return "Quartiles of the data", [[None, q[0], "#FF0000"], [q[0], q[1], "#FFC000"],
+                                     [q[1], q[2], "#92D050"], [q[2], None, "#00B050"]]
 
 
 # ==========================================
@@ -1006,7 +1357,7 @@ def find_match_guesses(checks: list) -> list:
     books = {}
     for path, s_section, s_key, sheet, col_keys in checks:
         try:
-            xls = books.get(path) or books.setdefault(path, pd.ExcelFile(path))
+            xls = books.get(path) or books.setdefault(path, excel_file(path))
         except Exception:
             continue
         if sheet is None:
@@ -1075,7 +1426,7 @@ def score_dt_candidate(path: str) -> float:
     """
     cfg = config.DT_CONFIG
     try:
-        xls = pd.ExcelFile(path)
+        xls = excel_file(path)
     except Exception:
         return 0.0
 
@@ -1275,15 +1626,24 @@ def next_report_path(prev_path: str, target_idx=None):
         name_hit = find_ordinal(new_stem)  # the output folder is named after the NEW file name's ordinal
         folder = output_dir(job_folder, ordinal_idx=name_hit[1] if name_hit else None)
         return os.path.join(folder, new_stem + ext), None
-    if not hit:  # no year in the name: use the one written inside the file, and add the new year to the name
-        text_idx = text_ordinal(prev_path)
+    if not hit:  # no year in the name: use the one written inside the file (or go-live), add the new year to the name
+        text_idx, how = report_ordinal(prev_path)
         new_idx = _target_ordinal(text_idx, target_idx) if text_idx is not None else None
         if new_idx is not None:
             clean = re.sub(r"[\s_\-]*edited\s*$", "", stem, flags=re.IGNORECASE).rstrip()
-            new_stem = with_edited_tag(f"{clean} (السنة {ordinals[new_idx]})")
-            return (os.path.join(output_dir(job_folder, ordinal_idx=new_idx), new_stem + ext),
-                    f"No year in the file name - used the one inside it ({ordinals[text_idx]}) and added "
-                    f"'(السنة {ordinals[new_idx]})' to the new name")
+            word = f"(السنة {ordinals[new_idx]})"
+            if how == "golive":  # 'تقرير نهائي ... (انشاء)' -> 'تقرير نهائي ... (السنة الأولى)'
+                names = "|".join(_flex_regex(w) for w in config.FINAL_REPORT["golive"]["name_words"])
+                renamed, n = re.subn(rf"\(?\s*(?<![{ARABIC_CHARS}])(?:{names})(?![{ARABIC_CHARS}])\s*\)?",
+                                     word, clean, count=1)
+                new_stem = with_edited_tag(renamed if n else f"{clean} {word}")
+                note = (f"First-year job (no year yet, went live) → {word} "
+                        f"{'replaced the construction word' if n else 'added'} in the new name")
+            else:
+                new_stem = with_edited_tag(f"{clean} {word}")
+                note = (f"No year in the file name - used the one inside it ({ordinals[text_idx]}) and added "
+                        f"'{word}' to the new name")
+            return os.path.join(output_dir(job_folder, ordinal_idx=new_idx), new_stem + ext), note
     today = datetime.date.today().strftime("%Y-%m-%d")
     note = ("Last supported ordinal reached" if hit else "No year ordinal (الأولى, الثانية, ...) found in the name")
     return (os.path.join(output_dir(job_folder), with_edited_tag(f"{stem}_{today}") + ext),
@@ -1483,12 +1843,28 @@ def text_ordinal(path: str):
 
 
 def report_ordinal(path: str):
-    """(index, 'name' / 'text') - the year ordinal from the file name, else from inside the file; (None, None)."""
+    """
+    (index, how) - the year ordinal from the file name ('name'), else from inside the file ('text').
+    A first-year job (no year anywhere, the final report has the go-live date) gives (-1, 'golive'):
+    the report before السنة الأولى. A KPI report gets that from the go-live final report next to it.
+    (None, None) when nothing is found.
+    """
     hit = find_ordinal(os.path.splitext(os.path.basename(path))[0])
     if hit:
         return hit[1], "name"
     idx = text_ordinal(path)
-    return (idx, "text") if idx is not None else (None, None)
+    if idx is not None:
+        return idx, "text"
+    if golive_info(path) or golive_final_next_to(path):
+        return -1, "golive"
+    return None, None
+
+
+def year_label(idx) -> str:
+    """'السنة الثانية', or the go-live state (-1) of a first-year job."""
+    if idx == -1:
+        return "go-live report (انشاء - no year yet)"
+    return f"السنة {config.PREVIOUS_REPORT['ordinals'][idx]}"
 
 
 def _name_ordinal(path: str) -> int:
@@ -1681,9 +2057,13 @@ _FLEX = {"ا": "[اأإآ]", "أ": "[اأإآ]", "إ": "[اأإآ]", "آ": "[ا�
          "ي": "[يى]", "ى": "[يى]", "ة": "[ةه]", "ه": "[ةه]"}
 
 
+_MARKS = "ـً-ٰٟ"  # tatweel + tashkeel (ـ ً ٌ ٍ َ ُ ِ ّ ْ ...)
+
+
 def _flex_regex(phrase: str) -> str:
-    """Regex for an Arabic phrase that tolerates أ/ا, ى/ي, ة/ه variants, tatweel and extra spaces."""
-    words = [("ـ*".join(_FLEX.get(c, re.escape(c)) for c in w)) for w in phrase.split()]
+    """Regex for an Arabic phrase that tolerates أ/ا, ى/ي, ة/ه variants, tatweel, diacritics and extra spaces."""
+    phrase = re.sub(f"[{_MARKS}]", "", phrase)
+    words = [(f"[{_MARKS}]*".join(_FLEX.get(c, re.escape(c)) for c in w)) + f"[{_MARKS}]*" for w in phrase.split()]
     return r"\s+".join(words)
 
 
@@ -1716,20 +2096,23 @@ def find_final_report(folder: str, want_idx=None):
              and not re.search(r"[\s_\-]*edited\s*$", os.path.splitext(f)[0], re.IGNORECASE)]
     if not names:
         return None, [], "no .docx with 'نهائي' / 'نهائى' in its name"
-    with_phrase = []
+    with_phrase, unreadable = [], []
     for f in names:
         try:
             if _has_content_phrase(Document(os.path.join(folder, f))):
                 with_phrase.append(os.path.join(folder, f))
         except Exception:
-            continue
+            unreadable.append(f)
     if not with_phrase:
+        if unreadable:
+            return None, [], f"could not open {', '.join(unreadable)} - is it damaged?"
         listed = ", ".join(names)
         return None, [], f"found {listed}, but it does not contain '{config.FINAL_REPORT['content_phrase']}'"
     valid = [p for p in with_phrase if report_ordinal(p)[0] is not None]
     if not valid:
         listed = ", ".join(os.path.basename(p) for p in with_phrase)
-        return None, [], f"found {listed}, but no year (السنة الأولى ...) in its name or text"
+        return None, [], (f"found {listed}, but no year (السنة الأولى ...) in its name or text, "
+                          f"and no go-live date after '{config.FINAL_REPORT['golive']['phrase']} (...)'")
     return pick_source_by_ordinal(valid, want_idx), valid, None
 
 
@@ -1816,7 +2199,7 @@ def _highlight_span(p_elm, start: int, end: int, color: str):
         r.getparent().remove(r)
 
 
-def highlight_phrase_dates(doc, new_date=None) -> tuple:
+def highlight_phrase_dates(doc, new_date=None, phrases=None) -> tuple:
     """
     The date after each configured phrase: highlighted (to be filled in later), or - when new_date is
     given (the day the KPIs arrived by email) - replaced by it and un-highlighted.
@@ -1824,7 +2207,7 @@ def highlight_phrase_dates(doc, new_date=None) -> tuple:
     """
     cfg = config.FINAL_REPORT
     found, missing = [], []
-    for phrase in cfg["highlight_phrases"]:
+    for phrase in (cfg["highlight_phrases"] if phrases is None else phrases):
         rx = re.compile(rf"{_flex_regex(phrase)}\s*{_DATE_RX}")
         hits = 0
         for p, t_nodes, text in list(_doc_paragraphs(doc)):
@@ -1916,7 +2299,244 @@ def check_period_vs_weekly(final_path: str, wk_start, wk_end) -> list:
     return warnings
 
 
-def generate_final_report(src_path: str, output_path: str, target_idx=None, delivery=None) -> dict:
+# ---------- First-year jobs: the final report has the go-live date instead of a year ----------
+def _golive_regex():
+    g = config.FINAL_REPORT["golive"]
+    months = "|".join(_flex_regex(m) for m in sorted(g["months"], key=len, reverse=True))
+    date = (rf"(?P<d>{_D}{{1,2}})\s*(?:/\s*(?P<m>{_D}{{1,2}})\s*/|\s+(?P<mon>{months})\s+)\s*(?P<y>{_D}{{4}})")
+    # phrase + '(20 – 23/24)' + a few words without digits ('بدءً من تاريخ') + the go-live date
+    return re.compile(rf"{_flex_regex(g['phrase'])}\s*\([^()]{{0,40}}\)(?P<mid>[^0-9٠-٩.()]{{0,40}}?)\s*{date}")
+
+
+def find_golive(doc):
+    """
+    The go-live sentence of a first-year final report:
+    '... بالجودة المطلوبة طبقاً لكراسة ... رقم (20 – 23/24) بدءً من تاريخ 6 ابريل 2025' (or 6/4/2025).
+    Returns {p, t_nodes, start, end, old, date, arabic_digits} (start/end = the part after the brackets) or None.
+    A sentence that already says 'لتشغيل السنة ... في الفترة من' is not a go-live sentence.
+    """
+    months = {normalize_arabic(k): v for k, v in config.FINAL_REPORT["golive"]["months"].items()}
+    num = lambda s: int(s.translate(_TO_WESTERN))
+    rx = _golive_regex()
+    for p, t_nodes, text in _doc_paragraphs(doc):
+        for m in rx.finditer(text):
+            mid = normalize_arabic(m.group("mid"))
+            if "سنه" in mid or "فتره" in mid:
+                continue
+            month = num(m.group("m")) if m.group("m") else months.get(normalize_arabic(m.group("mon")))
+            try:
+                day = datetime.date(num(m.group("y")), month, num(m.group("d")))
+            except (TypeError, ValueError):
+                continue
+            return {"p": p, "t_nodes": t_nodes, "start": m.start("mid"), "end": m.end("y"),
+                    "old": text[m.start("mid"):m.end("y")].strip(), "date": day,
+                    "arabic_digits": any(c in AR_DIGITS for c in m.group("d") + m.group("y"))}
+    return None
+
+
+_GOLIVE_CACHE = {}
+
+
+def golive_info(path: str):
+    """Go-live date of a first-year final report (no year ordinal in its text + the go-live sentence), else None."""
+    if not path or not _is_final_report_name(os.path.basename(path)):
+        return None
+    try:
+        key = (os.path.normcase(os.path.abspath(path)), os.path.getmtime(path))
+    except OSError:
+        return None
+    if key not in _GOLIVE_CACHE:
+        try:
+            doc = Document(path)
+            has_year = any(h["is_year"] for h in find_text_ordinals(doc))
+            hit = None if has_year else find_golive(doc)
+            _GOLIVE_CACHE[key] = hit["date"] if hit else None
+        except Exception:
+            _GOLIVE_CACHE[key] = None
+    return _GOLIVE_CACHE[key]
+
+
+def golive_final_next_to(path: str):
+    """For a KPI report without any year: the first-year (go-live) final report in the same folder, or None."""
+    if not path or _is_final_report_name(os.path.basename(path)):
+        return None
+    folder = os.path.dirname(os.path.abspath(path))
+    try:
+        files = os.listdir(folder)
+    except OSError:
+        return None
+    for f in files:
+        if (f.lower().endswith(".docx") and not f.startswith("~$") and _is_final_report_name(f)
+                and not re.search(r"[\s_\-]*edited\s*$", os.path.splitext(f)[0], re.IGNORECASE)
+                and golive_info(os.path.join(folder, f))):
+            return os.path.join(folder, f)
+    return None
+
+
+def _add_years(day: datetime.date, n: int) -> datetime.date:
+    try:
+        return day.replace(year=day.year + n)
+    except ValueError:  # 29 February
+        return day.replace(year=day.year + n, day=28)
+
+
+def golive_period(golive: datetime.date, idx: int) -> tuple:
+    """Period of year idx (0 = السنة الأولى) after the go-live day: 6/4/2025 -> (6/4/2025, 5/4/2026)."""
+    return _add_years(golive, idx), _add_years(golive, idx + 1) - datetime.timedelta(days=1)
+
+
+def _new_paragraph_after(p_elm, text: str):
+    """Adds a paragraph after p_elm with the same paragraph + first-run formatting (no list number, no highlight)."""
+    new_p = p_elm.makeelement(qn("w:p"), {})
+    ppr = p_elm.find(qn("w:pPr"))
+    if ppr is not None:
+        ppr = copy.deepcopy(ppr)
+        for child in ppr.findall(qn("w:numPr")) + ppr.findall(qn("w:sectPr")):
+            ppr.remove(child)
+        new_p.append(ppr)
+    run = new_p.makeelement(qn("w:r"), {})
+    src = next((r for r in p_elm.iter(qn("w:r")) if (r.findtext(qn("w:t")) or "").strip()), None)
+    if src is not None and src.find(qn("w:rPr")) is not None:
+        run.append(copy.deepcopy(src.find(qn("w:rPr"))))
+        _set_highlight(run, None)
+    t = run.makeelement(qn("w:t"), {})
+    t.text = text
+    t.set(qn("xml:space"), "preserve")
+    run.append(t)
+    new_p.append(run)
+    p_elm.addnext(new_p)
+
+
+def apply_golive(doc, idx: int) -> tuple:
+    """
+    First-year final report -> year idx (0 = السنة الأولى):
+    - the go-live sentence 'رقم (..) بدءً من تاريخ 6 ابريل 2025' -> 'رقم (..) لتشغيل السنة الأولى في الفترة من
+      6/4/2025 حتى 5/4/2026'
+    - 'بالجودة المطلوبة' must occur quality_count (3) times: the FIRST one gets the same period after it
+    - the closing line is added after the sentence if the report does not have it
+    Returns (changes, warnings, info {date, idx, start, end}).
+    """
+    cfg, g = config.FINAL_REPORT, config.FINAL_REPORT["golive"]
+    changes, warnings = [], []
+    hit = find_golive(doc)
+    if not hit:
+        return changes, ["Go-live date not found - the period / year were NOT written"], None
+    start, end = golive_period(hit["date"], idx)
+    fmt = lambda d: (f"{d.day}/{d.month}/{d.year}".translate(_TO_ARABIC) if hit["arabic_digits"]
+                     else f"{d.day}/{d.month}/{d.year}")
+    period = f"{cfg['period_start']} {fmt(start)} {cfg['period_joiners'][0]} {fmt(end)}"
+    year_text = g["year_text"].format(ordinal=config.PREVIOUS_REPORT["ordinals"][idx], period=period)
+
+    q_rx = re.compile(_flex_regex(g["quality_phrase"]))
+    occurrences = [(p, t_nodes, text, m) for p, t_nodes, text in _doc_paragraphs(doc) for m in q_rx.finditer(text)]
+
+    _replace_span(hit["t_nodes"], hit["start"], hit["end"], " " + year_text)
+    changes.append(f"«{hit['old']}» → «{year_text}»")
+
+    # The one right after 'إنشاء وتشغيل ...' (same paragraph); else the first one when there are exactly quality_count
+    a_rx = re.compile("|".join(_flex_regex(a) for a in g.get("quality_anchors", [])) or r"(?!)")
+    anchored = [o for o in occurrences if o[0] is not hit["p"] and a_rx.search(o[2][:o[3].start()])]
+    want = g.get("quality_count", 3)
+    if not anchored and len(occurrences) != want:
+        warnings.append(f"'{g['quality_phrase']}' was not found after «{' / '.join(g.get('quality_anchors', []))}» "
+                        f"and was found {len(occurrences)} time(s) instead of {want} - "
+                        f"the period was NOT added after it, please check")
+    else:
+        p, t_nodes, text, m = anchored[0] if anchored else occurrences[0]
+        after = text[m.end():m.end() + 30]
+        if p is hit["p"]:
+            warnings.append(f"The first '{g['quality_phrase']}' is the go-live sentence itself - nothing added")
+        elif re.match(rf"\s*(?:{_flex_regex(cfg['period_start'])}|{_flex_regex('من')})?\s*{_DATE_RX}", after):
+            warnings.append(f"The first '{g['quality_phrase']}' already has a period after it - left as it is")
+        else:
+            _replace_span(t_nodes, m.end() - 1, m.end(), text[m.end() - 1] + " " + period)
+            changes.append(f"«{g['quality_phrase']}» (1st) → «{g['quality_phrase']} {period}»")
+
+    line = g.get("closing_line", "")
+    if line and not any(normalize_arabic(line) in normalize_arabic(t) for _, _, t in _doc_paragraphs(doc)):
+        _new_paragraph_after(hit["p"], line)
+        changes.append(f"Added the closing line «{line}»")
+    return changes, warnings, {"date": hit["date"], "idx": idx, "start": start, "end": end}
+
+
+def describe_golive(info: dict) -> str:
+    d = lambda x: f"{x.day}/{x.month}/{x.year}"
+    named = " (file name says انشاء too)" if info.get("named") else ""
+    return (f"First-year job{named}: no year in the report, went live on {d(info['date'])} → "
+            f"السنة {config.PREVIOUS_REPORT['ordinals'][info['idx']]} = {d(info['start'])} → {d(info['end'])}")
+
+
+def dt_source(dt_path) -> tuple:
+    """
+    Who made the drive test: ('ours', why) when the file has one of FINAL_REPORT drive_test 'ours_markers'
+    in a sheet name or header, ('company', why) for any other recognized DT layout, (None, why) otherwise.
+    """
+    if not dt_path or not os.path.isfile(dt_path):
+        return None, "no Drive Test file"
+    markers = [m.strip().lower() for m in config.FINAL_REPORT["drive_test"].get("ours_markers", []) if m.strip()]
+    if markers:
+        try:
+            xls = excel_file(dt_path)
+            names = [s.lower() for s in xls.sheet_names]
+            for s in xls.sheet_names:
+                head = pd.read_excel(xls, sheet_name=s, nrows=1)
+                names += [str(c).lower() for c in head.columns]
+            hit = next((m for m in markers if any(m in n for n in names)), None)
+            if hit:
+                return "ours", f"'{hit}' found in {os.path.basename(dt_path)}"
+        except Exception:
+            pass
+    try:
+        sheets = {x.strip().lower() for x in excel_file(dt_path).sheet_names}
+    except Exception:
+        sheets = set()
+    known = [x for x in config.FINAL_REPORT["drive_test"].get("company_sheets", []) if x.strip().lower() in sheets]
+    if len(known) >= 2:
+        return "company", f"{os.path.basename(dt_path)} has the company's sheets ({', '.join(known[:3])}...)"
+    if score_dt_candidate(dt_path) > 0:
+        return "company", f"{os.path.basename(dt_path)} has the company's Drive Test layout"
+    return None, f"{os.path.basename(dt_path)} is not a recognized Drive Test layout"
+
+
+def apply_dt_source(doc, source, why) -> tuple:
+    """
+    'نتائج القياس الميداني الذي قام به الجهاز بالمنطقة بتاريخ 25/6/2025 (مرفق-2)':
+    DT from the company -> '... الذي قامت به الشركة نظراً لتعذر ... بناءاً على طلب اللجنة بتاريخ 25/6/2025 (مرفق-2)'
+    (the date is then set to the KPI email day, or highlighted, by highlight_phrase_dates). Otherwise only notes.
+    Returns (changes, notes, warnings).
+    """
+    g = config.FINAL_REPORT["drive_test"]
+    head = _flex_regex(g["heading"])
+    us_rx = re.compile(rf"{head}\s*(?P<who>{_flex_regex(g['by_us'])}[^0-9٠-٩()]{{0,60}}?{_flex_regex('بتاريخ')})"
+                       rf"\s*{_DATE_RX}")
+    co_rx = re.compile(rf"{head}\s*{_flex_regex(g.get('by_company_marker') or g['by_company'])}")
+    us_hits = [(p, t, text, m) for p, t, text in _doc_paragraphs(doc) for m in us_rx.finditer(text)]
+    co_found = any(co_rx.search(text) for _, _, text in _doc_paragraphs(doc))
+    changes, notes, warnings = [], [], []
+    who = {"company": "the COMPANY", "ours": "US (the NTRA)"}.get(source)
+    if who:
+        notes.append(f"Drive test made by {who}: {why}")
+    if not us_hits and not co_found:
+        warnings.append(f"The drive test sentence «{g['heading']} ... (مرفق-2)» was not found - please check")
+    elif source == "company":
+        for p, t_nodes, text, m in reversed(us_hits):
+            _replace_span(t_nodes, m.start("who"), m.end("who"), g["by_company"])
+            changes.append(f"«{g['heading']} {m.group('who')}» → «{g['heading']} {g['by_company']}»")
+        if co_found and not us_hits:
+            notes.append("The drive test sentence already says it came from the company")
+    elif source == "ours":
+        if co_found:
+            warnings.append("Our own drive test, but the report says the company made it "
+                            f"(«{g['heading']} الذي قامت به الشركة ...») - please check (مرفق-2)")
+        for _, _, _, m in us_hits:
+            warnings.append(f"Our own drive test: please check «{m.group(0)}» (date left as it is)")
+    else:
+        warnings.append(f"Could not tell who made the drive test ({why}) - the (مرفق-2) sentence was left as it "
+                        f"is, please check")
+    return changes, notes, warnings
+
+
+def generate_final_report(src_path: str, output_path: str, target_idx=None, delivery=None, dt_path=None) -> dict:
     """
     Copies last year's final report and: shifts the period years (+1), sets the report date to today,
     fills the two request dates with the day the KPIs arrived by email (delivery info) or else highlights
@@ -1924,28 +2544,64 @@ def generate_final_report(src_path: str, output_path: str, target_idx=None, deli
     """
     cfg = config.FINAL_REPORT
     doc = Document(src_path)
-    periods = shift_period_years(doc, cfg["year_shift"])
+    warnings, golive = [], None
+    named_golive = re.search("|".join(_flex_regex(w) for w in cfg["golive"]["name_words"]),
+                             os.path.basename(src_path))
+    if golive_info(src_path):  # first-year job: write the year + period from the go-live date (no +1 shift)
+        periods, warnings, golive = apply_golive(doc, target_idx if target_idx is not None else 0)
+        ordinals = []
+        if golive:
+            golive["named"] = bool(named_golive)
+            if not named_golive:
+                warnings.append(f"The text says first year (go-live date, no year), but the file name has no "
+                                f"«{cfg['golive']['name_words'][-1]}» - please check")
+    else:
+        if named_golive:
+            warnings.append(f"The file name says «{cfg['golive']['name_words'][-1]}» (first year) but the text "
+                            f"already has a year or no go-live date - treated as a normal report, please check")
+        periods = shift_period_years(doc, cfg["year_shift"])
     report_date = set_report_date(doc)
-    highlighted, not_found = highlight_phrase_dates(doc, delivery["date"] if delivery else None)
-    ordinals = apply_text_ordinals(find_text_ordinals(doc, target_idx=target_idx))
+    source, why = dt_source(dt_path)
+    dt_changes, dt_notes, dt_warnings = apply_dt_source(doc, source, why)  # before the dates are filled
+    warnings += dt_warnings
+    # KPI sentence <- the KPI email day; the company's drive test sentence <- the drive test day (from the DT file)
+    dt_phrase = cfg["drive_test"]["date_phrase"]
+    kpi_phrases = [p for p in cfg["highlight_phrases"] if normalize_arabic(p) != normalize_arabic(dt_phrase)]
+    highlighted, not_found = highlight_phrase_dates(doc, delivery["date"] if delivery else None, kpi_phrases)
+    dt_day = excel_details(dt_path)["date"] if source == "company" else None
+    dt_done, dt_missing = highlight_phrase_dates(doc, dt_day.date() if dt_day is not None else None, [dt_phrase])
+    if source == "company":
+        if dt_missing:
+            warnings.append(f"Phrase not found, the drive test date was NOT filled: «{dt_phrase} D/M/Y»")
+        elif dt_day is None:
+            warnings.append(f"No date found inside the Drive Test file - the date after «{dt_phrase}» "
+                            f"was left highlighted, please fill it in")
+        else:
+            dt_changes += [f"date from the Drive Test file: {c}" for c in dt_done]
+    else:
+        highlighted += dt_done
+    if golive is None:
+        ordinals = apply_text_ordinals(find_text_ordinals(doc, target_idx=target_idx))
     _ensure_parent(output_path)
     doc.save(output_path)
-    warnings = []
     if not periods:
         warnings.append(f"No '{cfg['period_start']} D/M/Y حتى D/M/Y' period found - no years were changed")
     if not report_date:
         warnings.append(f"Phrase not found, today's date was NOT added: «{cfg['report_date_phrase']} D/M/Y»")
     warnings += [f"Phrase not found, nothing highlighted: «{p}»" for p in not_found]
-    if not ordinals:
+    if not ordinals and not golive:
         warnings.append("No year ordinal (السنة الثانية ...) was changed inside the text")
     if delivery is None and highlighted:
-        warnings.append("No email with this year's KPIs found - the request dates were left highlighted")
+        warnings.append("No email with this year's KPIs found - the KPI date was NOT filled "
+                        "(left highlighted), please fill it in")
     return {"periods": periods, "report_date": report_date, "highlighted": highlighted, "ordinals": ordinals,
-            "warnings": warnings, "delivery": delivery}
+            "warnings": warnings, "delivery": delivery, "golive": golive,
+            "dt_changes": dt_changes, "dt_notes": dt_notes}
 
 
 def describe_final_result(res: dict) -> str:
-    lines = [f"• Years: {c}" for c in res["periods"]]
+    lines = [f"🆕 {describe_golive(res['golive'])}"] if res.get("golive") else []
+    lines += [f"• {'Year text' if res.get('golive') else 'Years'}: {c}" for c in res["periods"]]
     lines += [f"• Report date (today): {c}" for c in res.get("report_date", [])]
     if res.get("delivery"):
         lines.append(f"• KPIs received (from the email thread): {describe_delivery(res['delivery'])}")
@@ -1953,6 +2609,8 @@ def describe_final_result(res: dict) -> str:
     else:
         lines += [f"• Highlighted: {c}" for c in res["highlighted"]]
     lines += [f"• Ordinal: {c}" for c in res["ordinals"]]
+    lines += [f"ℹ {n}" for n in res.get("dt_notes", [])]
+    lines += [f"• Drive test sentence: {c}" for c in res.get("dt_changes", [])]
     lines += [f"⚠ {w}" for w in res["warnings"]]
     return "\n".join(lines)
 
@@ -2280,7 +2938,7 @@ def excel_details(path: str) -> dict:
     """
     out = {"kind": None, "year": None, "date": None, "start": None}
     try:
-        xls = pd.ExcelFile(path)
+        xls = excel_file(path)
     except Exception:
         return out
     if score_dt_candidate(path) > 0:
@@ -2392,7 +3050,7 @@ def content_fingerprint(path: str):
     h = hashlib.sha1()
     try:
         if ext in (".xlsx", ".xls", ".xlsm"):
-            sheets = pd.read_excel(path, sheet_name=None, header=None)
+            sheets = pd.read_excel(excel_file(path), sheet_name=None, header=None)
             for name in sorted(sheets):
                 h.update(name.encode("utf-8"))
                 h.update(sheets[name].to_csv(index=False, header=False).encode("utf-8"))
@@ -2592,14 +3250,16 @@ def plan_job_years(folder: str) -> dict:
     idx_k = report_ordinal(kpi)[0] if kpi else None
     idx_f = report_ordinal(final)[0] if final else None
     if idx_k is not None and idx_f is not None and idx_k != idx_f:
-        plan["error"] = (f"Last year's reports disagree on the year: KPI report = {ordinals[idx_k]}, "
-                         f"final report = {ordinals[idx_f]}. Fix the file name / text first.")
+        plan["error"] = (f"Last year's reports disagree on the year: KPI report = {year_label(idx_k)}, "
+                         f"final report = {year_label(idx_f)}. Fix the file name / text first.")
         return plan
     base = idx_k if idx_k is not None else idx_f
     if base is None:
-        plan["error"] = "No year (السنة الأولى ...) found in last year's reports (name or text)."
+        plan["error"] = ("No year (السنة الأولى ...) found in last year's reports (name or text), "
+                         "and no go-live date in the final report.")
         return plan
     plan["base_idx"] = base
+    plan["golive"] = golive_info(final) if final else None
     if not kpi:
         warn("KPI report (مؤشرات الجودة) not found - only the final report will be made.")
     if not final:
@@ -2643,6 +3303,12 @@ def plan_job_years(folder: str) -> dict:
         if wk["start"] is not None and dt["date"] < wk["start"]:
             warn(f"{ordinals[idx]}: Drive Test {_d(dt['date'])} is before its Weekly data starts "
                  f"({_d(wk['start'])}) - please check.")
+        if plan.get("golive") and wk["start"] is not None:  # first-year job: the Weekly data shows which year it is
+            by_data = max(0, round((wk["start"].date() - plan["golive"]).days / 365.25))
+            if by_data != idx:
+                warn(f"{ordinals[idx]}: the Weekly data starts {_d(wk['start'])}, about {by_data} year(s) after the "
+                     f"go-live day {_d(plan['golive'])} - that looks like السنة {ordinals[min(by_data, len(ordinals) - 1)]}"
+                     f". Choose the year manually if needed.")
         existing = output_dir(folder, ordinal_idx=idx)
         if os.path.isdir(existing) and any(f.lower().endswith(".docx") for f in os.listdir(existing)):
             warn(f"'{os.path.basename(existing)}' already has reports - they will be overwritten.")
@@ -2657,7 +3323,11 @@ def plan_job_years(folder: str) -> dict:
 def describe_plan(plan: dict) -> str:
     ordinals = config.PREVIOUS_REPORT["ordinals"]
     lines = []
-    if plan["base_idx"] is not None:
+    if plan.get("golive"):
+        g = plan["golive"]
+        lines.append(f"🆕 First-year job: the final report has no year yet - went live on {_d(g)}")
+        lines.append(f"Last year's reports: {year_label(plan['base_idx'])}")
+    elif plan["base_idx"] is not None:
         lines.append(f"Last year's reports: {ordinals[plan['base_idx']]}")
         for label, p in (("KPI", plan["kpi"]), ("Final", plan["final"]), ("KMZ", plan["kmz"])):
             if p:
@@ -2676,7 +3346,7 @@ def describe_plan(plan: dict) -> str:
 
 def _sheet_choice(path: str, section: str) -> dict:
     """{sheet key: sheet} for a DT ("DT_CONFIG") or Weekly ("WEEKLY_CONFIG", key 'sheet_name') file."""
-    sheets = pd.ExcelFile(path).sheet_names
+    sheets = excel_file(path).sheet_names
     keys = ["sheet_name"] if section == "WEEKLY_CONFIG" else list(config.DT_CONFIG["sheets"])
     return {k: match_sheet(sheets, section, k)[0] for k in keys}
 
@@ -2722,8 +3392,12 @@ def generate_year(job: str, year: dict, kpi_src, final_src, kmz_src, word_path: 
         out, note = next_report_path(final_src, target_idx=idx)
         if note:
             res["notes"].append(f"Final report: {note}")
-        fr = generate_final_report(final_src, out, target_idx=idx, delivery=(deliveries or {}).get(idx))
+        fr = generate_final_report(final_src, out, target_idx=idx, delivery=(deliveries or {}).get(idx),
+                                   dt_path=year.get("dt"))
         res["delivery"] = fr["delivery"]
+        if fr.get("golive"):
+            res["notes"].append(f"Final report: {describe_golive(fr['golive'])}")
+        res["notes"] += [f"Final report: {n}" for n in fr["dt_notes"] + [f"Drive test sentence: {c}" for c in fr["dt_changes"]]]
         res["warnings"] += [f"Final report: {w}" for w in fr["warnings"]]
         res["final"], problems, notes = secure_report_folder(out)
         res["problems"] += problems
@@ -2773,6 +3447,636 @@ def zip_year_folder(job_folder: str, idx: int, files: list, dest_dir: str) -> st
 # ==========================================
 # 4. DESKTOP GUI APPLICATION
 # ==========================================
+class CustomMapWindow:
+    """
+    Step 4 'Custom Map': any KMZ (optional) + any Drive Test sheet 'Time, Date, Latitude, Longitude, <metric>'
+    -> a new .kmz with the points, optionally colored by value ranges you set, opened in Google Earth Pro.
+    """
+    FONT = ("Segoe UI", 9)
+
+    def __init__(self, parent, excel_path: str = "", kmz_path: str = ""):
+        self.parent = parent
+        self.win = tk.Toplevel(parent)
+        self.win.title("Custom Google Earth Map")
+        self.win.geometry(f"880x{min(940, self.win.winfo_screenheight() - 90)}")
+        self.win.minsize(760, 600)
+        self.win.transient(parent)
+        self.df, self.records, self.dropped = None, [], 0
+        self.rows = []
+        self.out_edited = self.name_edited = False
+        self.last_out = self.last_xlsx = None
+        self.shapes, self.inside = [], None
+        self.split_var, self.hide_out_var = tk.BooleanVar(value=False), tk.BooleanVar(value=False)
+        self.xlsx_var, self.area_var = tk.BooleanVar(value=True), tk.StringVar()
+
+        self.kmz_var, self.excel_var, self.sheet_var = tk.StringVar(value=kmz_path), tk.StringVar(), tk.StringVar()
+        self.col_vars = {k: tk.StringVar() for k, _ in POINT_FIELDS}
+        self.color_var, self.legend_var = tk.BooleanVar(value=True), tk.BooleanVar(value=True)
+        self.txt_var, self.hide_var = tk.BooleanVar(value=True), tk.BooleanVar(value=True)
+        self.name_var, self.out_var, self.preset_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self._build()
+        self._load_shapes()
+        if excel_path and os.path.isfile(excel_path):
+            self._load_excel(excel_path)
+
+    # ---------- layout ----------
+    def _combo(self, parent, var, width, values=(), state="readonly"):
+        cb = ttk.Combobox(parent, textvariable=var, values=list(values), width=width, state=state, font=self.FONT)
+        cb.bind("<MouseWheel>", lambda e: "break")  # the wheel must not change the choice by accident
+        return cb
+
+    def _build(self):
+        f = self.FONT
+        # Buttons + status stay at the bottom; the sections scroll when the screen is short
+        self.status = tk.Label(self.win, text="", font=f, justify="left", anchor="w", wraplength=820)
+        self.status.pack(side="bottom", fill="x", padx=12, pady=(2, 8))
+        btns = tk.Frame(self.win)
+        btns.pack(side="bottom", fill="x", padx=10, pady=(4, 2))
+        canvas = tk.Canvas(self.win, highlightthickness=0)
+        bar = ttk.Scrollbar(self.win, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        canvas.pack(side="top", fill="both", expand=True)
+        w = tk.Frame(canvas)
+        body_id = canvas.create_window((0, 0), window=w, anchor="nw")
+        w.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(body_id, width=e.width))
+
+        def wheel(e):
+            if canvas.bbox("all") and canvas.bbox("all")[3] > canvas.winfo_height():
+                canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+        self.win.bind("<MouseWheel>", wheel)
+
+        files = tk.LabelFrame(w, text="1. Files", font=("Segoe UI", 10, "bold"), padx=8, pady=4)
+        files.pack(fill="x", padx=10, pady=(8, 4))
+        tk.Label(files, text="KMZ (optional):", font=f).grid(row=0, column=0, sticky="w")
+        kmz_e = tk.Entry(files, textvariable=self.kmz_var, width=78, font=f)
+        kmz_e.grid(row=0, column=1, padx=4, pady=2)
+        kmz_e.bind("<FocusOut>", lambda e: self._kmz_changed())
+        kmz_e.bind("<Return>", lambda e: self._kmz_changed())
+        tk.Button(files, text="Browse...", command=self._browse_kmz).grid(row=0, column=2)
+        tk.Button(files, text="✕", command=lambda: (self.kmz_var.set(""), self._kmz_changed())).grid(row=0, column=3, padx=(2, 0))
+        tk.Label(files, text="Empty = a new KMZ with only the points", fg="#777777", font=("Segoe UI", 8)).grid(
+            row=1, column=1, sticky="w", padx=4)
+        tk.Label(files, text="Drive Test Excel:", font=f).grid(row=2, column=0, sticky="w")
+        tk.Entry(files, textvariable=self.excel_var, width=78, font=f, state="readonly").grid(row=2, column=1, padx=4, pady=2)
+        tk.Button(files, text="Browse...", command=self._browse_excel).grid(row=2, column=2)
+        tk.Label(files, text="Sheet:", font=f).grid(row=3, column=0, sticky="w")
+        self.sheet_cb = self._combo(files, self.sheet_var, 40)
+        self.sheet_cb.grid(row=3, column=1, sticky="w", padx=4, pady=2)
+        self.sheet_cb.bind("<<ComboboxSelected>>", lambda e: self._load_sheet())
+
+        cols = tk.LabelFrame(w, text="2. Columns (the sheet's order: Time, Date, Latitude, Longitude, metric)",
+                             font=("Segoe UI", 10, "bold"), padx=8, pady=4)
+        cols.pack(fill="x", padx=10, pady=4)
+        self.col_cbs = {}
+        for i, (key, label) in enumerate(POINT_FIELDS):
+            tk.Label(cols, text=label, font=("Segoe UI", 9, "bold" if key == "metric" else "normal")).grid(
+                row=0, column=i, sticky="w", padx=4)
+            cb = self._combo(cols, self.col_vars[key], 34 if key == "metric" else 14)
+            cb.grid(row=1, column=i, sticky="w", padx=4)
+            cb.bind("<<ComboboxSelected>>", lambda e, k=key: self._columns_changed(k))
+            self.col_cbs[key] = cb
+        self.info_lbl = tk.Label(cols, text="Select a Drive Test Excel file.", fg="#555555", font=f, justify="left")
+        self.info_lbl.grid(row=2, column=0, columnspan=5, sticky="w", padx=4, pady=(4, 0))
+
+        colors = tk.LabelFrame(w, text="3. Colors", font=("Segoe UI", 10, "bold"), padx=8, pady=4)
+        colors.pack(fill="x", padx=10, pady=4)
+        tk.Checkbutton(colors, text="Color the points by value", variable=self.color_var, font=f,
+                       command=self._toggle_colors).pack(anchor="w")
+        self.ranges_box = tk.Frame(colors)
+        self.ranges_box.pack(fill="x")
+        top = tk.Frame(self.ranges_box)
+        top.pack(fill="x", pady=(2, 4))
+        tk.Label(top, text="Preset:", font=f).pack(side="left")
+        names = [p["name"] for p in config.GOOGLE_EARTH.get("custom_map_presets", [])] + ["Quartiles of the data"]
+        self.preset_cb = self._combo(top, self.preset_var, 26, names)
+        self.preset_cb.pack(side="left", padx=4)
+        self.preset_cb.bind("<<ComboboxSelected>>", lambda e: self._load_preset())
+        tk.Checkbutton(top, text="Show a legend on the map", variable=self.legend_var, font=f).pack(side="left", padx=(16, 0))
+
+        head = tk.Frame(self.ranges_box)
+        head.pack(fill="x")
+        for text, width in (("From (≥)", 12), ("To (<)", 12), ("Color", 9), ("Points", 10), ("", 4)):
+            tk.Label(head, text=text, width=width, anchor="w", font=("Segoe UI", 9, "bold")).pack(side="left", padx=2)
+        self.rows_frame = tk.Frame(self.ranges_box)
+        self.rows_frame.pack(fill="x")
+        bottom = tk.Frame(self.ranges_box)
+        bottom.pack(fill="x", pady=(4, 0))
+        self.add_btn = tk.Button(bottom, text="+ Add range", command=lambda: self._add_row(None, None, "#00B0F0"))
+        self.add_btn.pack(side="left")
+        self.counts_lbl = tk.Label(bottom, text="", font=f, fg="#555555", justify="left")
+        self.counts_lbl.pack(side="left", padx=10)
+        tk.Label(self.ranges_box, text="Empty box = no limit. A value goes to the FIRST range it fits (top to bottom). "
+                                       "Points outside every range / without a value keep the plain icon.",
+                 fg="#777777", font=("Segoe UI", 8), wraplength=780, justify="left").pack(anchor="w", pady=(4, 0))
+
+        area = tk.LabelFrame(w, text="4. Area - inside / outside", font=("Segoe UI", 10, "bold"), padx=8, pady=4)
+        area.pack(fill="x", padx=10, pady=4)
+        tk.Checkbutton(area, text="Split the points by a shape in the KMZ (circle / polygon):", variable=self.split_var,
+                       font=f, command=self._update_area).grid(row=0, column=0, columnspan=2, sticky="w")
+        self.area_cb = self._combo(area, self.area_var, 92)
+        self.area_cb.grid(row=1, column=0, columnspan=2, sticky="w", padx=(22, 0), pady=2)
+        self.area_cb.bind("<<ComboboxSelected>>", lambda e: (self.split_var.set(True), self._update_area()))
+        area_opts = tk.Frame(area)
+        area_opts.grid(row=2, column=0, columnspan=2, sticky="w", padx=(22, 0))
+        tk.Checkbutton(area_opts, text="Hide the outside points on the map", variable=self.hide_out_var,
+                       font=f).pack(side="left")
+        tk.Checkbutton(area_opts, text="Save an Excel file: Summary + Inside / Outside sheets", variable=self.xlsx_var,
+                       font=f).pack(side="left", padx=12)
+        self.area_lbl = tk.Label(area, text="", font=f, fg="#555555", justify="left")
+        self.area_lbl.grid(row=3, column=0, columnspan=2, sticky="w", padx=(22, 0), pady=(2, 0))
+
+        out = tk.LabelFrame(w, text="5. Output", font=("Segoe UI", 10, "bold"), padx=8, pady=4)
+        out.pack(fill="x", padx=10, pady=4)
+        tk.Label(out, text="Point set name:", font=f).grid(row=0, column=0, sticky="w")
+        name_e = tk.Entry(out, textvariable=self.name_var, width=60, font=f)
+        name_e.grid(row=0, column=1, sticky="w", padx=4, pady=2)
+        name_e.bind("<Key>", lambda e: setattr(self, "name_edited", True))
+        tk.Label(out, text="Save as:", font=f).grid(row=1, column=0, sticky="w")
+        out_e = tk.Entry(out, textvariable=self.out_var, width=78, font=f)
+        out_e.grid(row=1, column=1, padx=4, pady=2)
+        out_e.bind("<Key>", lambda e: setattr(self, "out_edited", True))
+        tk.Button(out, text="Browse...", command=self._browse_out).grid(row=1, column=2)
+        opts = tk.Frame(out)
+        opts.grid(row=2, column=1, sticky="w")
+        tk.Checkbutton(opts, text="Also save the points as .txt", variable=self.txt_var, font=f).pack(side="left")
+        tk.Checkbutton(opts, text="Hide the KMZ's other point sets", variable=self.hide_var, font=f).pack(side="left", padx=12)
+
+        tk.Button(btns, text="🗺 Build KMZ & Open Google Earth", command=self.build, bg="#0F5C7E", fg="white",
+                  font=("Segoe UI", 10, "bold"), padx=10, pady=3).pack(side="left")
+        self.shot_btn = tk.Button(btns, text="📷 Capture Screenshot", command=self.capture, padx=8, pady=3, state="disabled")
+        self.shot_btn.pack(side="left", padx=8)
+        self.xlsx_btn = tk.Button(btns, text="📊 Open Excel", command=lambda: os.startfile(self.last_xlsx),
+                                  padx=8, pady=3, state="disabled")
+        self.xlsx_btn.pack(side="left")
+        tk.Button(btns, text="Close", command=self.win.destroy, padx=12, pady=3).pack(side="right")
+
+    # ---------- files / sheet / columns ----------
+    def _browse_kmz(self):
+        start = os.path.dirname(self.kmz_var.get() or self.excel_var.get()) or None
+        path = filedialog.askopenfilename(parent=self.win, title="Select the KMZ", initialdir=start,
+                                          filetypes=[("Google Earth KMZ", "*.kmz")])
+        if path:
+            self.kmz_var.set(os.path.normpath(path))
+            self._kmz_changed()
+
+    def _kmz_changed(self):
+        self._update_defaults()
+        self._load_shapes()
+
+    def _load_shapes(self):
+        """Fills the area list from the KMZ's polygons / circles (circles and yellow shapes first)."""
+        kmz = self.kmz_var.get().strip()
+        if getattr(self, "_shapes_of", None) == kmz:
+            return
+        self._shapes_of, self.shapes = kmz, []
+        error = ""
+        if kmz and os.path.isfile(kmz):
+            try:
+                self.shapes = google_earth.list_area_shapes(kmz)
+            except Exception as e:
+                error = f"Could not read the shapes in the KMZ: {e}"
+        self.area_cb.config(values=[s["label"] for s in self.shapes])
+        self.area_var.set(self.shapes[0]["label"] if self.shapes else "")
+        self._no_shape_msg = error or ("No polygon or circle found in this KMZ." if kmz else
+                                       "Select a KMZ (section 1) that has the area drawn on it.")
+        self._update_area()
+
+    def _shape(self):
+        return next((s for s in self.shapes if s["label"] == self.area_var.get()), None)
+
+    def _update_area(self):
+        """Marks each point inside / outside the chosen shape and shows the counts and averages."""
+        self.inside = None
+        shape = self._shape()
+        if not shape:
+            self.area_lbl.config(text=self._no_shape_msg, fg="#B25900" if self.split_var.get() else "#777777")
+            return
+        if not self.split_var.get():
+            self.area_lbl.config(text="Tick the box to split the points into inside / outside this shape.",
+                                 fg="#777777")
+            return
+        if not self.records:
+            self.area_lbl.config(text="Select the Drive Test sheet first.", fg="#777777")
+            return
+        self.inside = google_earth.points_inside(self.records, shape)
+        unit = self._unit()
+        ins = [p for p, i in zip(self.records, self.inside) if i]
+        outs = [p for p, i in zip(self.records, self.inside) if not i]
+        text = (f"{describe_stats('Inside', value_stats(ins, unit), unit)}\n"
+                f"{describe_stats('Outside', value_stats(outs, unit), unit)}")
+        self.area_lbl.config(text=text, fg="#1B7F3B" if ins else "#B25900")
+
+    def _browse_excel(self):
+        start = os.path.dirname(self.excel_var.get() or self.kmz_var.get()) or None
+        path = filedialog.askopenfilename(parent=self.win, title="Select the Drive Test Excel file", initialdir=start,
+                                          filetypes=[("Excel files", "*.xlsx *.xls *.xlsm")])
+        if path:
+            self._load_excel(os.path.normpath(path))
+
+    def _browse_out(self):
+        cur = self.out_var.get()
+        path = filedialog.asksaveasfilename(parent=self.win, title="Save the new KMZ as", defaultextension=".kmz",
+                                            initialdir=os.path.dirname(cur) or None,
+                                            initialfile=os.path.basename(cur), filetypes=[("Google Earth KMZ", "*.kmz")])
+        if path:
+            self.out_var.set(os.path.normpath(path))
+            self.out_edited = True
+
+    def _load_excel(self, path: str):
+        try:
+            self.xls = excel_file(path)
+            sheets = self.xls.sheet_names
+        except Exception as e:
+            messagebox.showerror("Excel Error", f"Could not open the file:\n{e}", parent=self.win)
+            return
+        self.excel_var.set(path)
+        self.sheet_cb.config(values=sheets)
+        # First sheet that looks like 'Time, Date, Latitude, Longitude, <metric>'
+        pick = sheets[0]
+        for s in sheets:
+            try:
+                g = guess_point_columns(read_point_sheet(self.xls, s).head(200))
+            except Exception:
+                continue
+            if all(k in g for k in ("lat", "lon", "metric")):
+                pick = s
+                break
+        self.sheet_var.set(pick)
+        self._load_sheet()
+
+    def _load_sheet(self):
+        try:
+            self.df = read_point_sheet(self.xls, self.sheet_var.get())
+        except Exception as e:
+            self.df = None
+            messagebox.showerror("Sheet Error", f"Could not read the sheet:\n{e}", parent=self.win)
+            return
+        names = [c for c in self.df.columns if not c.startswith("Unnamed")]
+        guess = guess_point_columns(self.df)
+        self.event_cols = guess.get("events", [])
+        for key, _ in POINT_FIELDS:
+            extra = [EVENTS_METRIC] if key == "metric" and self.event_cols else []
+            self.col_cbs[key].config(values=([""] if key in ("time", "date") else []) + names + extra)
+            self.col_vars[key].set(guess.get(key, ""))
+        self._columns_changed("metric")
+
+    def _columns_changed(self, key):
+        self._read_records()
+        if key == "metric":
+            preset, ranges = default_ranges(self.col_vars["metric"].get(), [p["value"] for p in by_event_order(self.records)])
+            self.preset_var.set(preset)
+            self._set_rows(ranges)
+            events = preset == "Events"  # one row per event: no presets / extra ranges
+            self.preset_cb.config(state="disabled" if events else "readonly")
+            self.add_btn.config(state="disabled" if events else "normal")
+        self._update_defaults()
+        self._update_counts()
+        self._update_area()
+
+    def _read_records(self):
+        self.records, self.dropped = [], 0
+        cols = {k: v.get() for k, v in self.col_vars.items()}
+        cols["events"] = getattr(self, "event_cols", [])
+        if self.df is None or not all(cols[k] for k in ("lat", "lon", "metric")):
+            self.info_lbl.config(text="Choose the Latitude, Longitude and Metric columns.", fg="#B25900")
+            return
+        try:
+            self.records, self.dropped = custom_point_records(self.df, cols)
+        except Exception as e:
+            self.info_lbl.config(text=f"Could not read the columns: {e}", fg="red")
+            return
+        vals = [p["value"] for p in self.records if p["value"] is not None]
+        unit = self._unit()
+        text = f"{len(self.records)} points with coordinates"
+        if self.dropped:
+            text += f" ({self.dropped} rows without valid coordinates skipped)"
+        if cols["metric"] == EVENTS_METRIC:
+            text += "   ·   " + describe_stats("Events", value_stats(self.records)).split(" events ", 1)[1]
+            text += f"\n   from the columns: {', '.join(cols['events'])}"
+        elif vals:
+            text += (f"   ·   {cols['metric']}: min {min(vals):g}, average {sum(vals) / len(vals):.2f}, "
+                     f"max {max(vals):g} {unit}".rstrip())
+            if unit == "dBm" and "dbm" not in cols["metric"].lower():
+                text += "  (dBm: every value is between -140 and -10)"
+        missing = len(self.records) - len(vals)
+        if missing:
+            text += f"   ·   {missing} without a value"
+        self.info_lbl.config(text=text, fg="#B25900" if not self.records or not vals else "#1B7F3B")
+
+    def _unit(self) -> str:
+        """The metric's unit from its name, or 'dBm' when every value looks like a signal level."""
+        return metric_unit(self.col_vars["metric"].get(), [p["value"] for p in self.records])
+
+    def _update_defaults(self):
+        metric = self.col_vars["metric"].get()
+        short = "Events" if metric == EVENTS_METRIC else re.sub(r"[\\/:*?\"<>|]+", "", metric).strip(" .-") or "points"
+        if not self.name_edited:
+            self.name_var.set(f"{self.sheet_var.get()} - {short}" if self.sheet_var.get() else short)
+        if not self.out_edited:
+            src = self.kmz_var.get().strip() or self.excel_var.get().strip()
+            if src:
+                stem = re.sub(r"[\s_\-]*edited\s*$", "", os.path.splitext(os.path.basename(src))[0], flags=re.I)
+                self.out_var.set(os.path.join(os.path.dirname(src), f"{stem} - {short[:40]}.kmz"))
+
+    # ---------- color ranges ----------
+    def _toggle_colors(self):
+        if self.color_var.get():
+            self.ranges_box.pack(fill="x")
+        else:
+            self.ranges_box.pack_forget()
+
+    def _load_preset(self):
+        name = self.preset_var.get()
+        if name == "Quartiles of the data":
+            _, ranges = default_ranges("", [p["value"] for p in self.records], quartiles=True)
+        else:
+            preset = next((p for p in config.GOOGLE_EARTH.get("custom_map_presets", []) if p["name"] == name), None)
+            if not preset:
+                return
+            ranges = [list(r) for r in preset["ranges"]]
+        self._set_rows(ranges)
+        self._update_counts()
+
+    def _set_rows(self, ranges):
+        for r in self.rows:
+            r["frame"].destroy()
+        self.rows = []
+        for lo, hi, color in ranges:
+            self._add_row(lo, hi, color, update=False)
+
+    def _add_row(self, lo, hi, color, update=True):
+        fr = tk.Frame(self.rows_frame)
+        fr.pack(fill="x", pady=1)
+        if isinstance(lo, str):  # an event: its name instead of From / To
+            row = {"frame": fr, "event": lo, "color": color}
+            tk.Label(fr, text=lo, width=27, anchor="w", font=("Segoe UI", 9, "bold")).pack(side="left", padx=2)
+        else:
+            row = {"frame": fr, "lo": tk.StringVar(value="" if lo is None else f"{lo:g}"),
+                   "hi": tk.StringVar(value="" if hi is None else f"{hi:g}"), "color": color}
+        for key in (() if "event" in row else ("lo", "hi")):
+            e = tk.Entry(fr, textvariable=row[key], width=13, font=self.FONT)
+            e.pack(side="left", padx=2)
+            row[f"{key}_entry"] = e
+            row[key].trace_add("write", lambda *a: self._update_counts())
+        row["btn"] = tk.Button(fr, width=8, bg=color, activebackground=color, relief="raised",
+                               command=lambda r=row: self._pick_color(r))
+        row["btn"].pack(side="left", padx=4)
+        row["count"] = tk.Label(fr, width=10, anchor="w", font=self.FONT)
+        row["count"].pack(side="left", padx=2)
+        tk.Button(fr, text="✕", fg="#C62828", command=lambda r=row: self._remove_row(r)).pack(side="left", padx=2)
+        for text, d in (("▲", -1), ("▼", 1)):
+            tk.Button(fr, text=text, command=lambda r=row, d=d: self._move_row(r, d)).pack(side="left")
+        self.rows.append(row)
+        if update:
+            self._update_counts()
+
+    def _pick_color(self, row):
+        _, hex_color = colorchooser.askcolor(color=row["color"], parent=self.win, title="Point color")
+        if hex_color:
+            row["color"] = hex_color.upper()
+            row["btn"].config(bg=hex_color, activebackground=hex_color)
+
+    def _remove_row(self, row):
+        row["frame"].destroy()
+        self.rows.remove(row)
+        self._update_counts()
+
+    def _move_row(self, row, d):
+        i = self.rows.index(row)
+        j = i + d
+        if 0 <= j < len(self.rows):
+            self.rows[i], self.rows[j] = self.rows[j], self.rows[i]
+            for r in self.rows:
+                r["frame"].pack_forget()
+            for r in self.rows:
+                r["frame"].pack(fill="x", pady=1)
+            self._update_counts()
+
+    @staticmethod
+    def _num(text: str):
+        text = text.strip().replace(",", "")
+        return None if text == "" else float(text)
+
+    def _parse_ranges(self, mark: bool = True):
+        """[(lo, hi, color)] or raises ValueError naming the bad row."""
+        ranges, bad = [], None
+        for i, r in enumerate(self.rows, start=1):
+            if "event" in r:
+                ranges.append((r["event"], None, r["color"]))
+                continue
+            ok = True
+            try:
+                lo, hi = self._num(r["lo"].get()), self._num(r["hi"].get())
+                if lo is not None and hi is not None and lo >= hi:
+                    raise ValueError(f"Range {i}: 'From' ({lo:g}) must be smaller than 'To' ({hi:g})")
+                ranges.append((lo, hi, r["color"]))
+            except ValueError as e:
+                ok = False
+                bad = bad or (str(e) if "Range" in str(e) else f"Range {i}: not a number")
+            if mark:
+                for key in ("lo_entry", "hi_entry"):
+                    r[key].config(bg="white" if ok else "#FFD7D7")
+        if bad:
+            raise ValueError(bad)
+        return ranges
+
+    def _update_counts(self):
+        try:
+            ranges = self._parse_ranges()
+        except ValueError as e:
+            self.counts_lbl.config(text=f"⚠ {e}", fg="red")
+            return
+        groups, outside, no_value = classify_points(self.records, ranges)
+        for r, g in zip(self.rows, groups):
+            r["count"].config(text=str(len(g)), fg="#555555" if g else "#B25900")
+        parts = [f"Outside every range: {len(outside)}", f"No value: {len(no_value)}"]
+        self.counts_lbl.config(text="   ·   ".join(parts), fg="#B25900" if outside else "#555555")
+
+    # ---------- build / screenshot ----------
+    def build(self):
+        kmz, excel, out = self.kmz_var.get().strip(), self.excel_var.get().strip(), self.out_var.get().strip()
+        metric = self.col_vars["metric"].get()
+        if not excel or self.df is None:
+            messagebox.showwarning("No Excel", "Select the Drive Test Excel file and a sheet first.", parent=self.win)
+            return
+        if not self.records:
+            messagebox.showwarning("No Points", "No points with valid coordinates - check the chosen columns.",
+                                   parent=self.win)
+            return
+        if kmz and not os.path.isfile(kmz):
+            messagebox.showwarning("KMZ Not Found", f"This KMZ does not exist:\n{kmz}", parent=self.win)
+            return
+        if not out:
+            messagebox.showwarning("No Output", "Choose where to save the new KMZ.", parent=self.win)
+            return
+        if not out.lower().endswith(".kmz"):
+            out += ".kmz"
+        if kmz and os.path.normcase(os.path.abspath(out)) == os.path.normcase(os.path.abspath(kmz)):
+            messagebox.showwarning("Same File", "The output must not replace the original KMZ - choose another name.",
+                                   parent=self.win)
+            return
+        if os.path.exists(out) and not messagebox.askyesno("File Exists", f"Replace the existing file?\n\n{out}",
+                                                           parent=self.win):
+            return
+
+        shape = None
+        if self.split_var.get():
+            shape = self._shape()
+            if not shape:
+                messagebox.showwarning("No Area", f"{self._no_shape_msg}\n\nOr untick 'Split the points'.",
+                                       parent=self.win)
+                return
+            self._update_area()
+
+        unit = self._unit()
+        fmt_v = lambda v: "n/a" if v is None else v if isinstance(v, str) else f"{v:g} {unit}".rstrip()
+        what = "Event" if metric == EVENTS_METRIC else metric
+        where = {}
+        if shape:
+            where = {id(p): " | Inside" if i else " | Outside" for p, i in zip(self.records, self.inside)}
+        with_desc = lambda ps: [dict(p, desc=f"{p['date']} {p['time']} | {what}: {fmt_v(p['value'])}".strip()
+                                     + where.get(id(p), "")) for p in ps]
+        ranges, rows = None, []
+        if self.color_var.get():
+            try:
+                ranges = self._parse_ranges()
+            except ValueError as e:
+                messagebox.showerror("Color Ranges", str(e), parent=self.win)
+                return
+            if not ranges:
+                messagebox.showwarning("Color Ranges", "Add at least one range, or untick 'Color the points'.",
+                                       parent=self.win)
+                return
+            rows = [(color, range_label(lo, hi, unit)) for lo, hi, color in ranges]
+            _, outside, no_value = classify_points(self.records, ranges)
+            for label, ps in (("Outside the ranges", outside), ("No value", no_value)):
+                if ps:
+                    rows.append((None, label))
+            saved = load_user_settings().get("custom_map_ranges", {})
+            keep = []
+            if metric == EVENTS_METRIC:  # keep the colors of other sheets' events (Call Setup / HTTP End...)
+                names = {r[0] for r in ranges}
+                keep = [r for r in saved.get(metric, []) if isinstance(r[0], str) and r[0] not in names]
+            saved[metric] = keep + [list(r) for r in ranges]
+            save_user_setting("custom_map_ranges", saved)
+
+        def make_groups(points):
+            """One sub-folder per color range (+ outside the ranges / no value), or one plain folder."""
+            if not ranges:
+                return [{"label": f"{metric} ({len(points)})", "color": None, "points": with_desc(points)}]
+            in_ranges, outside, no_value = classify_points(points, ranges)
+            out = [{"label": f"{range_label(lo, hi, unit)} ({len(ps)})", "color": color, "points": with_desc(ps)}
+                   for (lo, hi, color), ps in zip(ranges, in_ranges)]
+            for label, ps in (("Outside the ranges", outside), ("No value", no_value)):
+                if ps:
+                    out.append({"label": f"{label} ({len(ps)})", "color": None, "points": with_desc(ps)})
+            return out
+
+        notes, stat_lines = [], []
+        if shape:
+            ins = [p for p, i in zip(self.records, self.inside) if i]
+            outs = [p for p, i in zip(self.records, self.inside) if not i]
+            groups = []
+            for label, ps, visible in ((f"Inside {shape['name']}", ins, True),
+                                       ("Outside", outs, not self.hide_out_var.get())):
+                sub = make_groups(ps)
+                g = ({"label": f"{label} ({len(ps)})", "color": None, "points": sub[0]["points"]} if not ranges
+                     else {"label": f"{label} ({len(ps)})", "groups": sub})
+                if not visible:
+                    g["visible"] = False
+                groups.append(g)
+            stat_lines = [describe_stats(lbl, value_stats(ps, unit), unit) for lbl, ps in
+                          (("Inside", ins), ("Outside", outs), ("All", self.records))]
+            notes = [describe_stats(lbl, value_stats(ps, unit), unit, power=False)  # legend: plain average only
+                     for lbl, ps in (("Inside", ins), ("Outside", outs))]
+        else:
+            groups = make_groups(self.records)
+        legend = None
+        if ranges and self.legend_var.get():
+            legend = google_earth.make_legend_png(metric, rows, notes)
+
+        data_name = self.name_var.get().strip() or metric
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+            res = google_earth.build_points_kmz(kmz or None, groups, out, data_name, legend_png=legend,
+                                                hide_others=self.hide_var.get(), strict=False)
+        except PermissionError:
+            messagebox.showerror("Could Not Save", f"Could not write:\n{out}\n\nIs it open in Google Earth? "
+                                                   "Close it and try again.", parent=self.win)
+            return
+        except Exception as e:
+            messagebox.showerror("KMZ Error", f"{e}\n\nDetails:\n{traceback.format_exc()}", parent=self.win)
+            return
+
+        lines = [f"✓ {os.path.basename(out)}: {len(self.records)} points in '{data_name}'"]
+        if ranges:
+            lines.append("   " + "  ·  ".join(g["label"] for g in make_groups(self.records)))
+        if shape:
+            lines.append(f"✓ Area '{shape['name']}': " + "  ·  ".join(stat_lines[:2])
+                         + ("  (outside points hidden on the map)" if self.hide_out_var.get() else ""))
+        if not kmz:
+            lines.append("✓ New KMZ (no original KMZ was selected)")
+        elif res["top_level"]:
+            lines.append("⚠ The KMZ has no single main folder - the points were added at its top level")
+        else:
+            lines.append(f"✓ Added inside the KMZ folder '{res['main_folder']}'")
+        if res["hidden"]:
+            lines.append(f"✓ Other point sets hidden: {', '.join(res['hidden'])}")
+        if self.txt_var.get():
+            txt = os.path.splitext(out)[0] + ".txt"
+            keys = [(k, self.col_vars[k].get()) for k, _ in POINT_FIELDS if self.col_vars[k].get()]
+            field = {"time": "time", "date": "date", "lat": "lat", "lon": "lon", "metric": "value"}
+            table = pd.DataFrame([{name: p[field[k]] for k, name in keys} for p in self.records])
+            if shape:
+                table["Area"] = ["Inside" if i else "Outside" for i in self.inside]
+            table.to_csv(txt, sep="\t", index=False, encoding="utf-8")
+            lines.append(f"✓ Points also saved as {os.path.basename(txt)}")
+        self.last_xlsx = None
+        if shape and self.xlsx_var.get():
+            xlsx = os.path.splitext(out)[0] + " - inside-outside.xlsx"
+            try:
+                write_area_excel(xlsx, self.df, self.records, self.inside,
+                                 {"area": f"{shape['name']} ({shape['desc']})", "excel": excel,
+                                  "sheet": self.sheet_var.get(), "metric": metric, "unit": unit, "events": self.event_cols}, ranges)
+                self.last_xlsx = xlsx
+                lines.append(f"✓ Excel saved → {xlsx}")
+            except PermissionError:
+                lines.append(f"⚠ Could not save the Excel file (is it open in Excel? close it and build again):\n   {xlsx}")
+            except Exception as e:
+                lines.append(f"⚠ Could not save the Excel file: {e}")
+        self.xlsx_btn.config(state="normal" if self.last_xlsx else "disabled")
+        google_earth.open_in_google_earth(out)
+        lines.append("→ Opening in Google Earth Pro... press 📷 when the map looks good.")
+        self.last_out = out
+        self.shot_btn.config(state="normal")
+        self.status.config(text="\n".join(lines), fg="#B25900" if any(l.startswith("⚠") for l in lines) else "#1B7F3B")
+
+    def capture(self):
+        if not self.last_out:
+            return
+        hwnd = google_earth.find_google_earth_window()
+        if not hwnd:
+            messagebox.showwarning("Google Earth Not Found", "Google Earth Pro is not open.", parent=self.win)
+            return
+        png = os.path.splitext(self.last_out)[0] + ".png"
+        if os.path.exists(png) and not messagebox.askyesno("Overwrite?", f"Replace the existing screenshot?\n\n{png}",
+                                                           parent=self.win):
+            return
+        google_earth.bring_to_front(hwnd)
+
+        def grab():
+            try:
+                w, h = google_earth.capture_google_earth(hwnd, png)
+                self.win.lift()
+                self.status.config(text=self.status.cget("text") + f"\n✓ Screenshot saved ({w}×{h}) → {png}",
+                                   fg="#1B7F3B")
+            except Exception as e:
+                messagebox.showerror("Screenshot Error", f"{e}\n\nDetails:\n{traceback.format_exc()}", parent=self.win)
+        self.win.after(800, grab)
+
+
 class TelecomReportGUI:
     def __init__(self, root):
         self.root = root
@@ -2921,6 +4225,9 @@ class TelecomReportGUI:
             ge_btns, text="② 📷 Capture Google Earth Screenshot",
             command=self.capture_google_earth, padx=8, pady=3
         ).pack(side="left")
+        tk.Button(
+            ge_btns, text="🎨 Custom Map...", command=self.open_custom_map, padx=8, pady=3
+        ).pack(side="left", padx=(8, 0))
         self.ge_label = tk.Label(
             ge_frame, text="Load a Drive Test file first, then press ①. Check the map in Google Earth, then press ②.",
             fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=800
@@ -2957,6 +4264,18 @@ class TelecomReportGUI:
         self.run_btn.pack(pady=(2, 10))
 
     # ---------- Google Earth ----------
+    def open_custom_map(self):
+        """Independent of the job: any KMZ + any Drive Test sheet/metric, optionally colored by value ranges."""
+        dt = self.dt_var.get().strip()
+        kmz = ""
+        if dt and os.path.isfile(dt):
+            try:
+                sources = google_earth.find_source_kmz(os.path.dirname(os.path.abspath(dt)))
+                kmz = sources[0] if len(sources) == 1 else ""
+            except OSError:
+                pass
+        CustomMapWindow(self.root, excel_path=dt if dt and os.path.isfile(dt) else "", kmz_path=kmz)
+
     def export_google_earth(self):
         dt_path = self.dt_var.get().strip()
         if not dt_path or not os.path.isfile(dt_path):
@@ -3518,7 +4837,7 @@ class TelecomReportGUI:
     def load_weekly(self, path: str, dt_path=None):
         """Loads the Weekly file, then auto-detects the DT file (or uses dt_path) and last year's reports."""
         try:
-            xls = pd.ExcelFile(path)
+            xls = excel_file(path)
             sheets = xls.sheet_names
             self.weekly_var.set(path)
             self.weekly_combo["values"] = sheets
@@ -3589,6 +4908,13 @@ class TelecomReportGUI:
                f"     → Output: {os.path.basename(os.path.dirname(output_path))}\\{os.path.basename(output_path)}")
         if len(valid) > 1:
             msg += f"\n     ({len(valid)} final reports in folder - using the one before the output year)"
+        golive = golive_info(best)
+        if golive:
+            hit = find_ordinal(os.path.basename(output_path))
+            if hit:
+                s, e = golive_period(golive, hit[1])
+                msg += (f"\n     🆕 First-year job: went live on {_d(golive)} → السنة "
+                        f"{config.PREVIOUS_REPORT['ordinals'][hit[1]]} = {_d(s)} → {_d(e)}")
         if note:
             msg += f"\n     ⚠ {note}"
         self.final_report_label.config(fg="#B25900" if note else "green", text=msg)
@@ -3634,7 +4960,8 @@ class TelecomReportGUI:
             job_folder = os.path.dirname(os.path.abspath(self.weekly_var.get().strip() or fr["path"]))
             deliveries, delivery_notes = self._kpi_deliveries(os.path.basename(job_folder))
             res = generate_final_report(fr["path"], fr["output_path"], self._target_idx(),
-                                        delivery=deliveries.get(out_idx) if out_idx is not None else None)
+                                        delivery=deliveries.get(out_idx) if out_idx is not None else None,
+                                        dt_path=self.dt_var.get().strip() or None)
             res["warnings"] += delivery_notes
             saved, problems, notes = secure_report_folder(fr["output_path"])
             fr["saved_path"] = saved
@@ -3754,7 +5081,7 @@ class TelecomReportGUI:
     def load_dt_file(self, path: str) -> bool:
         """Loads a Drive Test file into the UI and live-previews its metrics. Returns True on success."""
         try:
-            xls = pd.ExcelFile(path)
+            xls = excel_file(path)
             sheets = xls.sheet_names
             self.dt_var.set(path)
             for key, cb in self.dt_combos.items():

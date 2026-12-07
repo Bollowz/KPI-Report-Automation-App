@@ -160,6 +160,21 @@ GOOGLE_EARTH = {
     "icon_href": "http://maps.google.com/mapfiles/kml/shapes/placemark_circle.png",
     "icon_scale": 1.0,
     "kmz_edited_suffix": " - EDITED",
+    # Step 4 'Custom Map' window: color ranges offered for a metric. A preset is picked when the metric column
+    # name contains one of its keywords. Ranges: [from (>=), to (<), color] - None = open end.
+    # The ranges you last used for a metric are remembered (user_settings.json) and win over these.
+    "custom_map_presets": [
+        {"name": "Signal level (dBm)", "keywords": ["rxlev", "rscp", "rsrp", "dbm"],
+         "ranges": [[-75, None, "#00B050"], [-85, -75, "#92D050"], [-90, -85, "#FFFF00"],
+                    [-100, -90, "#FFC000"], [None, -100, "#FF0000"]]},
+        {"name": "Call setup time (sec)", "keywords": ["setup"],
+         "ranges": [[None, 5, "#00B050"], [5, 10, "#FFFF00"], [10, 15, "#FFC000"], [15, None, "#FF0000"]]},
+        {"name": "POLQA (MOS)", "keywords": ["polqa", "mos"],
+         "ranges": [[3.5, None, "#00B050"], [2.8, 3.5, "#FFFF00"], [1.6, 2.8, "#FFC000"], [None, 1.6, "#FF0000"]]},
+        {"name": "Throughput (kbps)", "keywords": ["throughput", "kbps"],
+         "ranges": [[20000, None, "#00B050"], [7000, 20000, "#92D050"], [2000, 7000, "#FFC000"],
+                    [None, 2000, "#FF0000"]]}
+    ],
     "exe_paths": [
         r"C:\Program Files\Google\Google Earth Pro\client\googleearth.exe",
         r"C:\Program Files (x86)\Google\Google Earth Pro\client\googleearth.exe"
@@ -217,7 +232,48 @@ FINAL_REPORT = {
     "report_date_phrase": "قامت اللجنة بإعداد هذا التقرير بتاريخ",
     # The date right after each of these phrases is highlighted (to be changed later by someone else)
     "highlight_phrases": ["طلب اللجنة بتاريخ", "الواردة من الشركة بتاريخ"],
-    "highlight_color": "yellow"
+    "highlight_color": "yellow",
+    # WHO MADE THE DRIVE TEST (مرفق-2). The sentence is 'نتائج القياس الميداني <who> بتاريخ D/M/Y (مرفق-2)'.
+    # DT from the company -> the 'by_us' wording is replaced by 'by_company' (its date after 'date_phrase' = the
+    # drive test day from the DT file). DT from us -> nothing is changed, you are asked to check it.
+    "drive_test": {
+        "heading": "نتائج القياس الميداني",
+        "by_us": "الذي قام به الجهاز",
+        "by_company": ("الذي قامت به الشركة نظراً لتعذر قيام الجهاز بإجراء القياسات الميدانية لأسباب أمنية "
+                       "والوارد من الشركة بناءاً على طلب اللجنة بتاريخ"),
+        # Enough to see that a report already has the company wording (spelling of the rest may vary)
+        "by_company_marker": "الذي قامت به الشركة",
+        # Its date = the drive test day read from the DT file (the most common date in it); the KPI email day
+        # goes only after the other highlight_phrases
+        "date_phrase": "طلب اللجنة بتاريخ",
+        # Sheet names / column headers found ONLY in OUR OWN drive test files (case-insensitive, part of the name).
+        # Empty for now: every recognized DT file is treated as the company's.
+        "ours_markers": [],
+        # Other company DT layouts (not read for KPIs yet): 2+ of these sheet names -> from the company
+        "company_sheets": ["DashBoard", "Rxlevel", "RSCP", "PolQa Auto Call Setup time", "POLQA Score",
+                           "HTTP_DL", "HTTP_UL"]
+    },
+    # FIRST-YEAR jobs: the final report has no year ordinal yet. Instead this phrase (the number in brackets
+    # after it can be anything and is kept) is followed by the day the site went live, e.g.
+    #   '... بالجودة المطلوبة طبقاً لكراسة ... رقم (20 – 23/24) بدءً من تاريخ 6 ابريل 2025.'
+    # It becomes '... رقم (20 – 23/24) لتشغيل السنة الأولى في الفترة من 6/4/2025 حتى 5/4/2026.'
+    "golive": {
+        "phrase": "بالجودة المطلوبة طبقاً لكراسة الشروط والمواصفات الخاصة بالممارسة المحدودة رقم",
+        # 'بالجودة المطلوبة' must occur this many times; the FIRST one gets the same period added after it
+        "quality_phrase": "بالجودة المطلوبة",
+        "quality_count": 3,
+        # ...preferably the first one after one of these words in the same paragraph ('من إنشاء وتشغيل ... بالجودة المطلوبة')
+        "quality_anchors": ["إنشاء وتشغيل", "انشاء وتشغيل"],
+        # {period} = 'في الفترة من <start> حتى <end>' (period_start + first period_joiner)
+        "year_text": "لتشغيل السنة {ordinal} {period}",
+        # Added as a new paragraph after that sentence when the report does not have it yet ("" = never)
+        "closing_line": "والأمر معروض على سيادتكم لاتخاذ ما ترونه مناسباً.",
+        # Word in the file name replaced by '(السنة الأولى)' (e.g. 'تقرير نهائي ... (انشاء).docx')
+        "name_words": ["انشاء", "إنشاء"],
+        "months": {"يناير": 1, "فبراير": 2, "مارس": 3, "ابريل": 4, "أبريل": 4, "إبريل": 4, "مايو": 5,
+                   "يونيو": 6, "يونية": 6, "يوليو": 7, "يولية": 7, "اغسطس": 8, "أغسطس": 8, "سبتمبر": 9,
+                   "اكتوبر": 10, "أكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12}
+    }
 }
 
 # ==========================================
