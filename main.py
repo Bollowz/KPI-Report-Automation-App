@@ -3748,23 +3748,39 @@ def job_base_name(folder: str) -> str:
     return strip_project_tag(os.path.basename(os.path.normpath(folder)))
 
 
-def tag_job_folder(folder: str, project: str):
-    """Renames the job folder to USO 'folder_format' (project added). Returns (folder, problem or '')."""
+def project_folder_name(name: str, project: str) -> str:
+    """Job folder name with the USO project (USO 'folder_format'): 'قريه الزيات' -> 'قريه الزيات [اسبقية 4]'."""
     fmt = config.USO.get("folder_format", "")
     if not fmt or not project:
-        return folder, ""
-    name = fmt.replace("{name}", job_base_name(folder)).replace("{project}", project.strip())
-    name = re.sub(r"\s+", " ", re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", name)).strip(" .")
+        return name
+    name = fmt.replace("{name}", strip_project_tag(name)).replace("{project}", project.strip())
+    return re.sub(r"\s+", " ", re.sub(r'[<>:"/\\|?*\x00-\x1f]', "-", name)).strip(" .")
+
+
+def tag_job_folder(folder: str, project: str):
+    """
+    Renames an EXISTING job folder to include its project. Returns (folder, problem or '').
+    OneDrive briefly locks a folder whose files it is uploading, so the rename is retried for a few seconds.
+    """
+    import gc
+    import time
+    name = project_folder_name(os.path.basename(os.path.normpath(folder)), project)
     if name == os.path.basename(os.path.normpath(folder)):
         return folder, ""
     new = os.path.join(os.path.dirname(os.path.normpath(folder)), name)
     if os.path.exists(new):
         return folder, f"a folder named '{name}' already exists"
-    try:
-        os.rename(folder, new)
-    except OSError as e:
-        return folder, f"{e} (is a file in it open?)"
-    return new, ""
+    gc.collect()  # closes Excel files this app read and no longer uses
+    for attempt in range(8):
+        try:
+            os.rename(folder, new)
+            return new, ""
+        except OSError as e:
+            if attempt == 7:
+                return folder, (f"Windows / OneDrive is still using the folder ({e.strerror}) - "
+                                f"rename it to '{name}' later yourself")
+            time.sleep(1)
+    return folder, ""
 
 
 def safe_folder_name(subject: str) -> str:
@@ -3854,7 +3870,7 @@ def _content_key(c: dict):
     return ("c", os.path.splitext(c["name"])[1].lower(), c["fp"]) if c.get("fp") else None
 
 
-def download_job(job: dict, progress=None) -> dict:
+def download_job(job: dict, progress=None, project_for=None) -> dict:
     """
     Saves the job's attachments (from every email with that subject) into its job folder:
     an existing folder with the same name, else <jobs_root>\\<month>\\<subject>.
@@ -3866,11 +3882,12 @@ def download_job(job: dict, progress=None) -> dict:
       those files get the email date added, last resort (1), (2)...
     Returns {folder, created, saved, skipped, duplicates: [(name, email_time, same_as)], renamed: [(old, new)],
              dated: [(old, new)], docx: [unique .docx names], excel: {name: (kind, year, date)},
-             newest: {'dt'/'weekly': path}}.
+             newest: {'dt'/'weekly': path}, project}.
+    project_for([(name, path)]) -> USO project or None: called once the attachments are downloaded, so a NEW
+    folder is created with its final name '<subject> [<project>]' (renaming it afterwards is blocked while
+    OneDrive uploads the new files).
     """
-    folder = job["existing"] or os.path.join(jobs_month_folder(), job["folder_name"])
-    created = not os.path.isdir(folder)
-    os.makedirs(folder, exist_ok=True)
+    folder, created, project = job["existing"], False, None
     tmp = tempfile.mkdtemp(prefix="kpi_dl_")
     try:
         # 1. Download everything to a temp folder (short paths), newest email first
@@ -3894,6 +3911,15 @@ def download_job(job: dict, progress=None) -> dict:
                 d = excel_details(c["tmp"])
                 c["kind"], c["year"], c["date"], c["start"] = d["kind"], d["year"], d["date"], d["start"]
                 c["tag"] = excel_date_tag(d)
+
+        # 2b. The job folder: the existing one, else <month>\<subject> [<USO project>]
+        if project_for:
+            project = project_for([(c["name"], c["tmp"]) for c in collected] + folder_files(folder))
+        if not folder:
+            name = project_folder_name(job["folder_name"], project) if project else job["folder_name"]
+            folder = os.path.join(jobs_month_folder(), name)
+        created = not os.path.isdir(folder)
+        os.makedirs(folder, exist_ok=True)
 
         # 3. Drop real duplicates (the newest email's copy is kept)
         unique, duplicates, seen = [], [], {}
@@ -3978,7 +4004,7 @@ def download_job(job: dict, progress=None) -> dict:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return {"folder": folder, "created": created, "saved": saved, "skipped": skipped, "duplicates": duplicates,
-            "renamed": renamed, "dated": dated, "docx": docx, "excel": excel, "newest": newest}
+            "renamed": renamed, "dated": dated, "docx": docx, "excel": excel, "newest": newest, "project": project}
 
 
 # ==========================================
@@ -4137,22 +4163,30 @@ def _row_names(village: str) -> list:
     return [w for w in (area_words(p) for p in parts) if w]
 
 
-def _job_texts(folder: str, subject: str = ""):
-    """(names to compare, all text to search for site codes / governorates) of a job folder."""
-    names = [subject, job_base_name(folder)]
-    text = [subject, job_base_name(folder)]
+def folder_files(folder: str) -> list:
+    """[(name, path)] of the files in a folder (none if it doesn't exist)."""
     try:
-        files = [f for f in os.listdir(folder) if os.path.isfile(os.path.join(folder, f)) and not f.startswith("~$")]
-    except OSError:
-        files = []
-    for f in files:
+        return [(f, os.path.join(folder, f)) for f in os.listdir(folder)
+                if os.path.isfile(os.path.join(folder, f)) and not f.startswith("~$")]
+    except (OSError, TypeError):
+        return []
+
+
+def _job_texts(folder, subject: str = "", files=None):
+    """
+    (names to compare, all text to search for site codes / governorates) of a job:
+    its folder's files, or files = [(name, path)] (e.g. attachments not saved in the job folder yet).
+    """
+    base = job_base_name(folder) if folder else ""
+    names, text = [subject, base], [subject, base]
+    for f, p in (folder_files(folder) if files is None else files):
         stem, ext = os.path.splitext(f)
         names.append(re.sub(r"\(.*?\)", " ", stem))
         text.append(stem)
-        p = os.path.join(folder, f)
         try:
             if ext.lower() in (".xlsx", ".xls", ".xlsm"):  # DT dashboard: 'Threshold (A9917 - الزيات )'
-                top = pd.read_excel(excel_file(p), sheet_name=0, header=None, nrows=15)
+                with excel_file(p) as xls:  # closed right away (an open file blocks renaming the folder)
+                    top = pd.read_excel(xls, sheet_name=0, header=None, nrows=15)
                 text.append(" ".join(str(v) for v in top.values.ravel() if pd.notna(v)))
             elif ext.lower() == ".docx":
                 text.append("".join(Document(p).element.body.itertext()))
@@ -4205,7 +4239,7 @@ def learn_project(job_name: str, place: dict) -> bool:
         return False
 
 
-def find_project(folder: str, subject: str = "") -> dict:
+def find_project(folder, subject: str = "", files=None) -> dict:
     """
     Which USO project the job belongs to. Tries, in order:
       1. a choice you made before for this job name (learned_projects.json)
@@ -4214,13 +4248,13 @@ def find_project(folder: str, subject: str = "") -> dict:
          ties go to the 'تم التشغيل' sheet and to the governorate named in the reports
     Returns {status: 'found' / 'ambiguous' / 'not_found' / 'error', place, how, candidates, names, uso, problems}.
     """
-    job_name = subject or job_base_name(folder)
+    job_name = subject or (job_base_name(folder) if folder else "")
     rows, uso, problems = load_uso()
     res = {"status": "error", "place": None, "how": "", "candidates": [], "names": [], "uso": uso,
            "problems": problems, "job_name": job_name}
     if not rows:
         return res
-    names, text = _job_texts(folder, subject)
+    names, text = _job_texts(folder, subject, files)
     res["names"] = names
     cands = uso_candidates(rows, names, text)
 
@@ -5733,8 +5767,15 @@ class TelecomReportGUI:
         def progress(text):
             self.dl_label.config(fg="#0F5C7E", text=text)
             self.root.update_idletasks()
+        found = {"lines": [], "place": None}
+
+        def project_for(files):
+            progress("Looking up the project in the USO sheet...")
+            found["lines"], found["place"] = self.lookup_project(None, job.get("subject", ""), files=files)
+            return found["place"]["project"] if found["place"] else None
+
         try:
-            res = download_job(job, progress)
+            res = download_job(job, progress, project_for)
             progress("Checking the job folder...")
             checks = check_job_folder(res["folder"])
         except Exception as e:
@@ -5780,10 +5821,12 @@ class TelecomReportGUI:
                 dates = ", ".join(f"{d.day}/{d.month}/{d.year}" if d is not None else "?" for d in versions)
                 lines.append(f"   ⚠ {len(versions)} {label} files (dates: {dates}) - loaded the one with the latest date: "
                              f"{os.path.basename(res['newest'][kind])}. Use Browse to pick another one.")
-        progress("Looking up the project in the USO sheet...")
-        project_lines, place = self.lookup_project(res["folder"], job.get("subject", ""))
-        lines += project_lines
-        if place:
+        lines += found["lines"]
+        place = found["place"]
+        if place and res["created"]:
+            lines.append("   ✎ Folder named with the project")
+        elif place:  # existing folder: add the project to its name
+            progress("Adding the project to the folder name...")
             new, problem = tag_job_folder(res["folder"], place["project"])
             if problem:
                 lines.append(f"   ⚠ The project was not added to the folder name: {problem}")
@@ -5825,10 +5868,10 @@ class TelecomReportGUI:
                                    "so nothing was loaded. Please browse for it manually.")
 
     # ---------- USO sheet: which project the job belongs to ----------
-    def lookup_project(self, folder: str, subject: str = "") -> tuple:
+    def lookup_project(self, folder, subject: str = "", files=None) -> tuple:
         """Finds the job's USO project (asks when unsure). Returns (summary lines for the download label, place)."""
         try:
-            res = find_project(folder, subject)
+            res = find_project(folder, subject, files)
         except Exception as e:
             return [f"   ⚠ USO project lookup failed: {e}"], None
         src = f"  (from {os.path.basename(res['uso'])})" if res["uso"] else ""
