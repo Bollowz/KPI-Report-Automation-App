@@ -15,6 +15,11 @@
       "polqa": [
         "PolQa Auto Call Setup time"
       ]
+    },
+    "WEEKLY_CONFIG_2G_4G": {
+      "sheet_name": [
+        "2G-3G Data"
+      ]
     }
   },
   "columns": {
