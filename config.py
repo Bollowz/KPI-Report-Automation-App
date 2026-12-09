@@ -7,9 +7,12 @@
 # The app picks the type from the KPI report (see "detect") or you choose it under "Output year (ordinal)".
 TEMPLATES = {
     "2G-3G": {"weekly": "WEEKLY_CONFIG_2G_3G", "dt": "DT_CONFIG_2G_3G",
-              "template_file": "KPIs_Template_2G-3G.docx"},
+              "template_file": "KPIs_Template_2G-3G.docx",
+              # No drive test (security reasons): Weekly data only - template without the DT tables / placeholders
+              "template_file_no_dt": "KPIs_Template_2G-3G_no_kpi.docx"},
     "2G-4G": {"weekly": "WEEKLY_CONFIG_2G_4G", "dt": "DT_CONFIG_2G_4G",
               "template_file": "KPIs_Template_2G-4G.docx",
+              "template_file_no_dt": "KPIs_Template_2G-4G_no_kpi.docx",
               # In the kept part of last year's KPI report every '3G' becomes '4G'
               "replace_words": {"3G": "4G"},
               # 'The area is covered by 1 site (2G)' -> '... 1 site (2G – 4G)' (number of sites kept)
@@ -18,6 +21,14 @@ TEMPLATES = {
 TEMPLATE_DEFAULT = "2G-3G"
 # The KPI report (not the final report) is a 2G-4G one when this word is written at least min_count times
 TEMPLATE_DETECT = {"word": "4G", "min_count": 2, "template": "2G-4G"}
+
+# No drive test for the job (Weekly data only): what is cut from last year's KPI report
+NO_DRIVE_TEST = {
+    # Removed with last year's calls table and the anchor sentence ('The below table summarizes ... calls ...')
+    "cut_phrases": ["The results of the drive test"],
+    # First heading of the KPI charts: where a report made without a drive test is cut the next year
+    "kpi_heading": "Key Performance Indicators"
+}
 
 # ==========================================
 # 1. WEEKLY REPORT (OSS) SETTINGS & METRIC NAMES - 2G-3G reports
@@ -456,4 +467,31 @@ DOWNLOAD = {
     # New job folders go to <jobs_root>\<current month number>\<email subject>  (e.g. Gawda\11\...)
     "jobs_root": r"C:\Users\LENOVO\OneDrive - NTRA-EG\Gawda",
     "max_jobs_listed": 40
+}
+
+# ==========================================
+# 11. USO SHEET - which project (المشروع) a downloaded job's area / village / road belongs to
+# ==========================================
+USO = {
+    # Folder with the 'USO d-m-yyyy.xlsx' workbooks: the newest one that opens is read (locked ones too)
+    "folder": r"C:\Users\LENOVO\OneDrive - NTRA-EG\USO Sheet",
+    "name_regex": r"^USO\b",
+    # Column headers (any sheet whose header row has the project + village columns is read)
+    "project_headers": ["المشروع"],
+    "village_headers": ["القرية"],
+    "governorate_headers": ["المحافظة"],
+    "code_headers": ["كود المحطة", "كود المحطة الموحد", "Vodafone Code"],
+    # No header row found -> these columns (project = A, village = F)
+    "fallback_columns": {"project": 1, "village": 6},
+    # Sheets of sites already on air: preferred when the same name is in several sheets
+    "live_sheet_words": ["تم التشغيل"],
+    # Words that only describe the place (ignored when comparing names; written Arabic-normalized, without 'ال')
+    "descriptor_words": ["طريق", "قريه", "ناحيه", "تجمع", "منطقه", "مدينه", "محطه", "عزبه"],
+    # Report / file-name words that are not part of the area name (Arabic-normalized, without 'ال')
+    "noise_words": ["تقرير", "عن", "مؤشرات", "جوده", "خاصه", "خاص", "نهائي", "انشاء", "سنه", "اولي", "اول",
+                    "ثانيه", "ثاني", "ثالثه", "ثالث", "رابعه", "رابع", "خامسه", "خامس", "تشغيل", "في", "من"],
+    # New job folders get the project added to their name ('' = don't rename). {name} = email subject
+    "folder_format": "{name} [{project}]",
+    "min_score": 0.75,      # name similarity needed to accept a match (0..1)
+    "tie_margin": 0.05      # different projects scoring this close -> you are asked to choose
 }
