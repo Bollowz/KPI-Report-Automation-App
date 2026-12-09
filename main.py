@@ -685,9 +685,13 @@ def generate_weekly_charts(weekly_path: str, selected_sheet: str, warnings_list:
         else:
             if metric_key == "Avail_Active":
                 min_v = float(np.nanmin(y_vals)) if len(y_vals) > 0 else 95.0
-                y_bottom = min(95.0, np.floor(min_v * 2) / 2.0)
+                # 0.5% steps near 100%; a bigger round step when a bad week stretches the axis (max ~12 lines)
+                step = next((st for st in (0.5, 1, 2, 2.5, 5, 10, 20)
+                             if (100 - np.floor(min(95.0, min_v) / st) * st) / st <= style["y_axis_bins"]), 20)
+                y_bottom = np.floor(min(95.0, min_v) / step) * step
                 ax.set_ylim(bottom=y_bottom, top=100.5)
-                ax.set_yticks(np.arange(y_bottom, 100.51, 0.5))
+                ax.set_yticks(np.arange(y_bottom, 100.01, step))
+                ax.yaxis.set_major_formatter(ticker.FormatStrFormatter("%.1f" if step < 1 else "%.0f"))
             else:
                 ax.yaxis.set_major_locator(ticker.MaxNLocator(nbins=style["y_axis_bins"], integer=True))
                 ax.yaxis.set_major_formatter(ticker.StrMethodFormatter("{x:,.0f}"))
