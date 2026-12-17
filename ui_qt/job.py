@@ -8,9 +8,11 @@ Questions the logic asks mid-way (a column it cannot match, call events logged t
 window's QtAsker (main.ask_column / main.choose_call_counting).
 """
 import os
+import traceback
 from dataclasses import dataclass, field
 
 import config
+import google_earth
 import main as core
 
 AUTO = None  # the Auto choice for the output year and the report type
@@ -51,6 +53,7 @@ class Job:
     metrics_error: str = ""    # why the metrics could not be read
     show_metrics: bool = False  # a new DT file was loaded: show the Metrics step (tkinter opened its window)
     ui: object = None           # asks the questions (QtAsker); None = no questions
+    ge_notice: Notice = None    # result of the last Google Earth export / screenshot
 
     # ---------- small helpers ----------
     @property
@@ -474,3 +477,164 @@ def metrics_state(job: Job) -> tuple:
     if any(c[3] is None for c in m["checks"]) or any(not w.startswith(core.MINOR) for w in m["warnings"]):
         return "check", "Something to check"
     return "done", "All within the thresholds"
+
+
+# ---------- Google Earth Map step (tkinter Step 4) ----------
+def job_output_dir(job: Job, job_folder: str, create: bool = False) -> str:
+    """tkinter _job_output_dir: the same 'Edited - السنة X' folder as this job's reports."""
+    for r in (job.prev_report, job.final_report):
+        if r and os.path.normcase(os.path.dirname(os.path.dirname(r["output_path"]))) == \
+                os.path.normcase(os.path.abspath(job_folder)):
+            path = os.path.dirname(r["output_path"])
+            break
+    else:
+        path = core.output_dir(job_folder)
+    if create:
+        os.makedirs(path, exist_ok=True)
+    return path
+
+
+def confirm_names(job: Job, build_checks) -> bool:
+    """tkinter _confirm_names: the review window for sheet / column names not known yet. False = cancelled."""
+    for _ in range(3):  # again after a sheet change: that sheet's columns are checked too
+        try:
+            guesses = core.find_match_guesses(build_checks())
+        except Exception:
+            return True  # the normal run reports any real file problem
+        if not guesses:
+            return True
+        chosen = core.review_match_guesses(job.ui, guesses)
+        if chosen is None:
+            job.status = ("Cancelled - the new sheet/column names were not confirmed.", "check")
+            return False
+        for g, name in chosen:
+            if g["type"] == "sheet":
+                _set_sheet(job, g, name)
+    return True
+
+
+def _set_sheet(job: Job, g: dict, name: str):
+    """tkinter _set_sheet_var: a sheet confirmed in the review window is selected if it is the loaded file's."""
+    if g["section"] == "WEEKLY_CONFIG":
+        if os.path.basename(job.weekly) in g["files"]:
+            job.weekly_sheet = name
+    elif g["key"] in job.dt_sheets and os.path.basename(job.dt) in g["files"]:
+        job.dt_sheets[g["key"]] = name
+
+
+def _ge_lines(lines: list) -> list:
+    """'✓ ...' / '⚠ ...' / '→ ...' result lines -> [(style, text)] for a notice card."""
+    return [("warn" if t.startswith("⚠") else "new" if t.startswith("→") else "out", t) for t in lines]
+
+
+def export_google_earth(job: Job):
+    """
+    tkinter export_google_earth (button ①): the 2G points -> '<job> السنة X.txt' and the EDITED .kmz (points
+    inside the main folder, green / red by the threshold) in the output folder, then opens Google Earth Pro.
+    """
+    dt_path = job.dt
+    if not dt_path or not os.path.isfile(dt_path):
+        job.errors.append(("No Drive Test File", "Please select (or autofill) the Drive Test Excel file first."))
+        return
+    folder = os.path.dirname(os.path.abspath(dt_path))
+    folder_name = os.path.basename(folder)
+    if not confirm_names(job, lambda: core.match_checks(dt=dt_path, metrics=False,
+                                                         dt_sheets={"rx_2g": job.dt_sheets["rx_2g"]})):
+        return
+    sheet = job.dt_sheets["rx_2g"]
+    warnings_list = []
+    try:
+        points = core.extract_2g_points(dt_path, sheet, warnings_list, parent_root=job.ui)
+        year, year_note = core.detect_drive_test_year(points)
+        out_hit = core.find_ordinal(os.path.basename(job_output_dir(job, folder)))
+        txt_name = core.txt_export_name(folder_name, year, out_hit[1] if out_hit else None)
+        lines = []
+
+        # 1. The original .kmz, with exactly ONE main folder (stop otherwise)
+        sources = google_earth.find_source_kmz(folder)
+        if len(sources) != 1:
+            reason = "No original .kmz" if not sources else f"{len(sources)} original .kmz files"
+            src = job.ui.ask_open_file(f"{reason} found - select the ORIGINAL .kmz to use", folder,
+                                       "Google Earth KMZ (*.kmz)") if job.ui else ""
+            if not src:
+                job.ge_notice = Notice("check", "Cancelled", "No .kmz selected - nothing was exported.")
+                return
+        else:
+            src = sources[0]
+        try:
+            main_folder = google_earth.get_main_folder(src)
+        except google_earth.KmzStructureError as e:
+            job.ge_notice = Notice("warn", "Stopped - nothing was exported", str(e))
+            job.errors.append(("KMZ Structure Problem", f"{e}\n\nOperation stopped - nothing was exported."))
+            return
+
+        # 2. Tab-delimited .txt named with the year (in the output folder)
+        out_dir = job_output_dir(job, folder, create=True)
+        txt_path = os.path.join(out_dir, txt_name)
+        points.to_csv(txt_path, sep="\t", index=False, encoding="utf-8")
+        lines.append(f"✓ Exported {len(points)} points → {txt_name}")
+        if year_note:
+            lines.append(f"⚠ {year_note}")
+
+        # 3. EDITED .kmz: the points inside the main folder (like Google Earth's .txt import)
+        out_kmz = os.path.join(out_dir, os.path.basename(google_earth.edited_kmz_path(src)))
+        threshold = config.DT_CONFIG["thresholds"]["rx_min_dbm"]
+        try:
+            counts = google_earth.build_edited_kmz(src, core.points_to_records(points), threshold, out_kmz, txt_name)
+        except PermissionError:
+            raise core.ReportAutomationError(
+                f"Could not write:\n{out_kmz}\n\nIt may be open/locked (e.g. by Google Earth). Close it and try again.")
+        where = f"inside folder '{main_folder}'" if main_folder else "at the top level (the .kmz has no folder)"
+        lines.append(f"✓ {os.path.basename(out_kmz)}: '{txt_name}' added {where} - "
+                     f"{counts['good']} green ≥ {threshold:g} dBm, {counts['bad']} red < {threshold:g} dBm")
+        if counts["hidden"]:
+            lines.append(f"✓ Older point sets hidden (untick → tick in Google Earth to show them): "
+                         f"{', '.join(counts['hidden'])}")
+        if not main_folder:
+            warnings_list.append("The .kmz has no main folder - points were added at the top level.")
+
+        # 4. Open in Google Earth Pro (it flies straight to the route)
+        google_earth.open_in_google_earth(out_kmz)
+        lines.append("→ Opening in Google Earth Pro... When the map looks good, press ② to save the screenshot.")
+        lines += [f"⚠ {w}" for w in dict.fromkeys(warnings_list)]
+        job.ge_notice = Notice("check" if warnings_list else "ok", "Map exported", "", _ge_lines(lines))
+        job.status = ("Map exported and opened in Google Earth Pro.", "ok")
+    except core.ReportAutomationError as e:
+        job.errors.append(("Google Earth Export Error", str(e)))
+    except Exception as e:
+        job.errors.append(("Google Earth Export Error", f"{e}\n\nDetails:\n{traceback.format_exc()}"))
+
+
+def screenshot_path(job: Job, create: bool = False) -> str:
+    """Where button ② saves the screenshot: '<output folder>\\<job name>.png' ('' without a DT file)."""
+    if not job.dt:
+        return ""
+    folder = os.path.dirname(os.path.abspath(job.dt))
+    return os.path.join(job_output_dir(job, folder, create=create), f"{core.job_base_name(folder)}.png")
+
+
+def edited_kmz_done(job: Job) -> str:
+    """The EDITED .kmz of this job's output folder, if it was made ('' if not)."""
+    if not job.dt:
+        return ""
+    folder = os.path.dirname(os.path.abspath(job.dt))
+    out_dir = job_output_dir(job, folder)
+    try:
+        return next((os.path.join(out_dir, f) for f in os.listdir(out_dir)
+                     if f.lower().endswith(".kmz") and "edited" in f.lower()), "")
+    except OSError:
+        return ""
+
+
+def ge_state(job: Job) -> tuple:
+    """Sidebar status of the Google Earth step."""
+    if core.no_dt_mode() and job.has_weekly():
+        return "done", "Not needed (no drive test)"
+    if not job.dt:
+        return "pending", "Export + screenshot"
+    png = screenshot_path(job)
+    if png and os.path.isfile(png):
+        return "done", "Screenshot saved"
+    if edited_kmz_done(job):
+        return "check", "Screenshot next (②)"
+    return "pending", "Export + screenshot"

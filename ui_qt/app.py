@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 from . import job as jobs
 from .dialogs import QtAsker
 from .files_step import FilesPage
+from .ge_step import GoogleEarthPage
 from .metrics_step import MetricsPage
 from .sheets_step import SheetsPage
 from .theme import build_qss, ltr, ui_font_family
@@ -32,8 +33,8 @@ STEPS = [  # (name, hint before anything is done)
     ("Generate", "KPI + final report"),
     ("Reply", "Outlook Reply-All"),
 ]
-FILES, SHEETS, METRICS = 1, 2, 3
-PORTED = (FILES, SHEETS, METRICS)
+FILES, SHEETS, METRICS, GOOGLE_EARTH = 1, 2, 3, 4
+PORTED = (FILES, SHEETS, METRICS, GOOGLE_EARTH)
 
 
 # ---------------------------------------------------------------- background work
@@ -210,6 +211,9 @@ class MainWindow(QMainWindow):
             elif i == METRICS:
                 self.metrics = MetricsPage(self.job)
                 self.stack.addWidget(self.metrics)
+            elif i == GOOGLE_EARTH:
+                self.ge = GoogleEarthPage(self.job, self.run, self.show_job)
+                self.stack.addWidget(self.ge)
             else:
                 self.stack.addWidget(not_ported_page(name))
         self.select(FILES)
@@ -302,6 +306,7 @@ class MainWindow(QMainWindow):
         self.steps[FILES].set_status(*jobs.files_state(self.job))
         self.steps[SHEETS].set_status(*jobs.sheets_state(self.job))
         self.steps[METRICS].set_status(*jobs.metrics_state(self.job))
+        self.steps[GOOGLE_EARTH].set_status(*jobs.ge_state(self.job))
 
     def sheet_picked(self, row: dict):
         """A sheet was picked in the Sheets step: a Drive Test sheet re-reads the metrics."""
@@ -314,6 +319,7 @@ class MainWindow(QMainWindow):
         self.files.refresh()
         self.sheets.refresh()
         self.metrics.refresh()
+        self.ge.refresh()
         self.header.show_job(self.job)
         self.show_states()
         text, kind = self.job.status

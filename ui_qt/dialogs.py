@@ -4,11 +4,13 @@ The questions the report logic asks mid-way (main.ask_column / choose_call_count
 QtAsker is passed to main.py's functions as `parent_root`. They run in a worker thread; each question is sent to
 the GUI thread (signal) and the worker waits until it is answered, as the tkinter dialogs did.
 """
+import os
 import threading
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QPushButton, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QMessageBox, QPushButton, QScrollArea,
+    QVBoxLayout, QWidget,
 )
 
 import main as core
@@ -117,6 +119,77 @@ class CallCountingDialog(_Dialog):
         self.accept()
 
 
+class _NoWheelCombo(QComboBox):
+    """The mouse wheel scrolls the list it is in, never silently changes a choice (as in the tkinter window)."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
+class ReviewDialog(_Dialog):
+    """'Confirm New Sheet / Column Names' (main.review_match_guesses): keep each guess or pick the right name."""
+
+    def __init__(self, parent, guesses: list):
+        super().__init__(parent, "Confirm New Sheet / Column Names", width=900)
+        self.setMinimumHeight(560)
+        self.guesses, self.result_value = guesses, None
+        self.lay.addWidget(SeverityCard(
+            "info", "These names are not in your lists yet. Check each one: keep the suggestion if it is right, "
+                    "or pick the correct one. Everything you confirm is saved to learned_aliases.json, so next "
+                    "time it is matched without asking.", title=f"{len(guesses)} name(s) to confirm"))
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        inner = QWidget()
+        il = QVBoxLayout(inner)
+        il.setContentsMargins(2, 2, 8, 2)
+        il.setSpacing(10)
+        self.combos = []
+        for g in guesses:
+            box, bl = card(core._guess_title(g))
+            bl.setSpacing(6)
+            bl.addWidget(label(f"Your names: {', '.join(repr(n) for n in core.known_names(g))}", "hint", wrap=True))
+            bl.addWidget(label(f"File(s): {', '.join(g['files'])}", "hint", wrap=True))
+            row = QHBoxLayout()
+            row.setSpacing(10)
+            lead = label("Suggested →" if g["guess"] else "No match found - pick one →", "fieldLabel")
+            lead.setStyleSheet(f"color: {'#B25900' if g['guess'] else '#C62828'};")
+            row.addWidget(lead)
+            combo = _NoWheelCombo()
+            combo.setFocusPolicy(Qt.StrongFocus)
+            if not g["guess"]:
+                combo.addItem("", "")
+            for o in g["options"]:
+                combo.addItem(ltr(str(o)), o)
+            combo.setCurrentIndex(max(combo.findData(g["guess"]), 0))
+            row.addWidget(combo, 1)
+            bl.addLayout(row)
+            il.addWidget(box)
+            self.combos.append(combo)
+        il.addStretch(1)
+        scroll.setWidget(inner)
+        self.lay.addWidget(scroll, 1)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.setObjectName("secondary")
+        cancel.clicked.connect(self.reject)
+        ok = QPushButton("Save && Continue")
+        ok.setObjectName("primary")
+        ok.clicked.connect(self._confirm)
+        row.addWidget(cancel)
+        row.addWidget(ok)
+        self.lay.addLayout(row)
+
+    def _confirm(self):
+        missing = [core._guess_title(g) for g, c in zip(self.guesses, self.combos) if not c.currentData()]
+        if missing:
+            QMessageBox.warning(self, "Pick a Name", "Please pick a name for:\n\n" + "\n".join(missing))
+            return
+        self.result_value = [(g, c.currentData()) for g, c in zip(self.guesses, self.combos)]
+        self.accept()
+
+
 class QtAsker(QObject):
     """The `parent_root` main.py's logic gets from the Qt window: ask_column / ask_call_counting."""
     _ask = Signal(object)
@@ -151,6 +224,20 @@ class QtAsker(QObject):
             d = ColumnDialog(self.window, file_label, sheet_name, metric_key, aliases_tried, available_cols)
             d.exec()
             return d.result_value
+        return self._call(ask)
+
+    def ask_review(self, guesses):
+        def ask():
+            d = ReviewDialog(self.window, guesses)
+            d.exec()
+            return d.result_value
+        return self._call(ask)
+
+    def ask_open_file(self, title: str, folder: str, filters: str) -> str:
+        """A file to use ('' if cancelled) - e.g. the original .kmz when the job folder has none or several."""
+        def ask():
+            path, _ = QFileDialog.getOpenFileName(self.window, title, folder, filters)
+            return os.path.normpath(path) if path else ""
         return self._call(ask)
 
     def ask_call_counting(self, file_label, analysis, raw_text, dedup_text):

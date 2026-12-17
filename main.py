@@ -237,8 +237,26 @@ def review_match_guesses(parent_root, guesses: list):
     """
     One window listing every guessed sheet/column. Each row has a dropdown preset to the guess:
     keep it (accept) or pick the right one. 'Save & Continue' saves them all to learned_aliases.json.
-    Returns [(guess, chosen name)] or None if cancelled.
+    Returns [(guess, chosen name)] or None if cancelled. parent_root: a tkinter root, or a UI object with
+    ask_review(guesses) (see ask_column).
     """
+    if hasattr(parent_root, "ask_review"):
+        chosen = parent_root.ask_review(guesses)
+    else:
+        chosen = _tk_review_window(parent_root, guesses)
+    if chosen:
+        for g, name in chosen:
+            learn_name("sheets" if g["type"] == "sheet" else "columns", g["section"], g["key"], name)
+    return chosen
+
+
+def known_names(g: dict) -> list:
+    """The names already known for a guessed sheet / column (shown in the review window)."""
+    return sheet_names_for(g["section"], g["key"]) if g["type"] == "sheet" else config_alias_list(g["section"], g["key"])
+
+
+def _tk_review_window(parent_root, guesses: list):
+    """The tkinter window of review_match_guesses: [(guess, chosen name)] or None if cancelled."""
     win = tk.Toplevel(parent_root)
     win.title("Confirm New Sheet / Column Names")
     win.geometry(geo(940, 560))
@@ -267,8 +285,7 @@ def review_match_guesses(parent_root, guesses: list):
         box = tk.Frame(rows, bd=1, relief="groove", padx=8, pady=6)
         box.pack(fill="x", pady=4)
         tk.Label(box, text=_guess_title(g), font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
-        known = (sheet_names_for(g["section"], g["key"]) if g["type"] == "sheet"
-                 else config_alias_list(g["section"], g["key"]))
+        known = known_names(g)
         tk.Label(box, anchor="w", justify="left", fg="#555555", font=("Segoe UI", 8), wraplength=S(880),
                  text=f"Your names: {', '.join(repr(n) for n in known)}\nFile(s): {', '.join(g['files'])}").pack(fill="x")
         line = tk.Frame(box)
@@ -300,9 +317,6 @@ def review_match_guesses(parent_root, guesses: list):
     tk.Button(btns, text="Save & Continue", command=confirm, bg="#0F5C7E", fg="white",
               font=("Segoe UI", 9, "bold"), padx=12).pack(side="right", padx=8)
     parent_root.wait_window(win)
-    if result["value"]:
-        for g, name in result["value"]:
-            learn_name("sheets" if g["type"] == "sheet" else "columns", g["section"], g["key"], name)
     return result["value"]
 
 
