@@ -335,6 +335,24 @@ class QtAsker(QObject):
     def show_warning(self, title: str, text: str):
         self._call(lambda: QMessageBox.warning(self.window, title, text))
 
+    def show_info(self, title: str, text: str):
+        self._call(lambda: QMessageBox.information(self.window, title, text))
+
+    def ask_pick_job(self, rows: list, labels: list, month_folder: str):
+        """Download: the index of the Outlook job to download, None = cancelled."""
+        from .download_dialogs import JobPickerDialog
+        return self._call(lambda: JobPickerDialog(self.window, rows, labels, month_folder).run())
+
+    def ask_project(self, res: dict, rows: list):
+        """Download: the job's USO place when unsure ('Which USO Project?'), None = skipped."""
+        from .download_dialogs import ProjectDialog
+        return self._call(lambda: ProjectDialog(self.window, res, rows).run())
+
+    def ask_years(self, plan: dict, text: str, folder: str) -> bool:
+        """Multi-year: 'Report Years Found' - True = generate them."""
+        from .download_dialogs import YearsDialog
+        return self._call(lambda: YearsDialog(self.window, plan, text, folder).run())
+
     def show_error(self, title: str, text: str):
         self._call(lambda: QMessageBox.critical(self.window, title, text))
 

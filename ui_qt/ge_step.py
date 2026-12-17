@@ -13,6 +13,7 @@ import google_earth
 import main as core
 
 from . import job as jobs
+from . import download
 from .custom_map import CustomMapDialog
 from .theme import ltr
 from .widgets import SeverityCard, card, label, page_shell, shadow
@@ -88,21 +89,25 @@ class GoogleEarthPage(QWidget):
     # ---------- ② screenshot (GUI thread, like tkinter: Google Earth must come to the front first) ----------
     def capture(self):
         job = self.job
-        if not job.dt:
+        queued = job.capture_queue[0] if job.capture_queue else None  # multi-year: the year open in Google Earth
+        if not job.dt and not queued:
             QMessageBox.warning(self, "No Drive Test File", "Please select the Drive Test Excel file first.")
             return
         hwnd = google_earth.find_google_earth_window()
         if not hwnd:
             QMessageBox.warning(self, "Google Earth Not Found", "Google Earth Pro is not open. Press ① first.")
             return
-        out_png = jobs.screenshot_path(job, create=True)
-        if os.path.exists(out_png) and QMessageBox.question(
-                self, "Overwrite?", f"Replace the existing screenshot?\n\n{out_png}") != QMessageBox.Yes:
-            return
+        if queued:
+            out_png = queued["png"]
+        else:
+            out_png = jobs.screenshot_path(job, create=True)
+            if os.path.exists(out_png) and QMessageBox.question(
+                    self, "Overwrite?", f"Replace the existing screenshot?\n\n{out_png}") != QMessageBox.Yes:
+                return
         google_earth.bring_to_front(hwnd)
-        QTimer.singleShot(800, lambda: self._grab(hwnd, out_png))  # time to come to the front and redraw
+        QTimer.singleShot(800, lambda: self._grab(hwnd, out_png, queued))  # time to come to the front and redraw
 
-    def _grab(self, hwnd, out_png: str):
+    def _grab(self, hwnd, out_png: str, queued=None):
         try:
             w, h = google_earth.capture_google_earth(hwnd, out_png)
         except Exception as e:
@@ -114,6 +119,9 @@ class GoogleEarthPage(QWidget):
         self.job.ge_notice = jobs.Notice("ok", "Screenshot saved", "",
                                          [("out", f"✓ Screenshot saved ({w}×{h}) → {out_png}")])
         self.job.status = (f"Screenshot saved: {os.path.basename(out_png)}", "ok")
+        if queued:
+            self.job.capture_queue.pop(0)
+            download.open_next_capture(self.job, after_first=True)
         self.on_change()
 
     # ---------- custom map (tkinter open_custom_map) ----------
@@ -146,7 +154,7 @@ class GoogleEarthPage(QWidget):
             self.prereq_box.addWidget(self.prereq)
         ready = bool(job.dt) and not no_dt
         self.export_btn.setEnabled(ready)
-        self.shot_btn.setEnabled(ready)
+        self.shot_btn.setEnabled(ready or bool(job.capture_queue))
 
         threshold = config.DT_CONFIG["thresholds"]["rx_min_dbm"]
         sheet = job.dt_sheets.get("rx_2g", "")
@@ -156,7 +164,13 @@ class GoogleEarthPage(QWidget):
             "The 2G points go into a .txt and the EDITED .kmz in the output folder, then Google Earth Pro opens it."))
 
         png = jobs.screenshot_path(job) if ready else ""
-        if png:
+        if job.capture_queue:  # multi-year: the year open in Google Earth
+            q = job.capture_queue[0]
+            self.shot_text.setText(ltr(f"Multi-year: the map of السنة {config.PREVIOUS_REPORT['ordinals'][q['idx']]} "
+                                       f"is saved as {os.path.basename(os.path.dirname(q['png']))}\\"
+                                       f"{os.path.basename(q['png'])}."))
+            self.shot_state.setText(f"{len(job.capture_queue)} year(s) left: each ② saves one and opens the next map.")
+        elif png:
             folder = os.path.basename(os.path.dirname(png))
             self.shot_text.setText(ltr(f"When the map looks good in Google Earth, the map view is saved as "
                                        f"{folder}\\{os.path.basename(png)}."))

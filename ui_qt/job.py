@@ -60,6 +60,10 @@ class Job:
     period_warnings: list = field(default_factory=list)  # final-report periods that do not match the Weekly data
     period_fixed: list = field(default_factory=list)     # [(final path, changes)] after 'Use the Weekly dates'
     reply_notice: Notice = None  # result of the last 'Open Reply-All'
+    dl_message: tuple = ("", "")  # (text, style) of the Download step's last message
+    dl_report: list = None      # the download's report lines (tkinter _show_dl_report)
+    dl_result: dict = None      # multi-year results {title, sections, footer, intro, failed}
+    capture_queue: list = field(default_factory=list)  # multi-year: [{idx, kmz, png}] screenshots still to take
 
     # ---------- small helpers ----------
     @property

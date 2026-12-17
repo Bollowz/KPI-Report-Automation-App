@@ -1,6 +1,6 @@
 """
-The new (PySide6) main window. Phase 2 of UI_REDESIGN_PLAN.md: ported step by step; the steps not ported yet
-point to the tkinter app (python main.py), which stays the working app until the merge.
+The new (PySide6) main window (UI_REDESIGN_PLAN.md, Phase 2): every step of the tkinter app, as a page.
+The tkinter app (python main.py) stays the working app until the merge.
 
     .venv\\Scripts\\python.exe -m ui_qt.app [--weekly FILE] [--shots DIR]
 """
@@ -18,13 +18,15 @@ from PySide6.QtWidgets import (
 from . import job as jobs
 from .dialogs import QtAsker
 from .files_step import FilesPage
+from .download import download_state
+from .download_step import DownloadPage
 from .ge_step import GoogleEarthPage
 from .generate_step import GeneratePage
 from .reply_step import ReplyPage
 from .metrics_step import MetricsPage
 from .sheets_step import SheetsPage
 from .theme import build_qss, ltr, ui_font_family
-from .widgets import SeverityCard, StepButton, card, label, page_shell, set_prop, shadow
+from .widgets import StepButton, label, set_prop, shadow
 
 STEPS = [  # (name, hint before anything is done)
     ("Download", "Outlook job"),
@@ -35,8 +37,7 @@ STEPS = [  # (name, hint before anything is done)
     ("Generate", "KPI + final report"),
     ("Reply", "Outlook Reply-All"),
 ]
-FILES, SHEETS, METRICS, GOOGLE_EARTH, GENERATE, REPLY = 1, 2, 3, 4, 5, 6
-PORTED = (FILES, SHEETS, METRICS, GOOGLE_EARTH, GENERATE, REPLY)
+DOWNLOAD, FILES, SHEETS, METRICS, GOOGLE_EARTH, GENERATE, REPLY = range(7)
 
 
 # ---------------------------------------------------------------- background work
@@ -184,16 +185,6 @@ class StatusBar(QFrame):
         self.bar.setRange(0, 0)
 
 
-def not_ported_page(name: str) -> QWidget:
-    page, lay = page_shell(name, "This step is not in the new window yet.")
-    c, cl = card()
-    cl.addWidget(SeverityCard("info", "Use the classic window for this step for now:  .venv\\Scripts\\python.exe "
-                                      "main.py", title="Coming in a later phase"))
-    lay.addWidget(c)
-    lay.addStretch(1)
-    return page
-
-
 # ---------------------------------------------------------------- main window
 class MainWindow(QMainWindow):
     job_changed = Signal()
@@ -230,7 +221,10 @@ class MainWindow(QMainWindow):
         outer.addLayout(main, 1)
 
         for i, (name, _) in enumerate(STEPS):
-            if i == FILES:
+            if i == DOWNLOAD:
+                self.download = DownloadPage(self.job, self.run)
+                self.stack.addWidget(self.download)
+            elif i == FILES:
                 self.files = FilesPage(self.job, self.run)
                 self.stack.addWidget(self.files)
             elif i == SHEETS:
@@ -248,8 +242,6 @@ class MainWindow(QMainWindow):
             elif i == REPLY:
                 self.reply = ReplyPage(self.job, self.run)
                 self.stack.addWidget(self.reply)
-            else:
-                self.stack.addWidget(not_ported_page(name))
         self.select(FILES)
         self.show_job()
 
@@ -280,7 +272,7 @@ class MainWindow(QMainWindow):
         self.step_group = QButtonGroup(side)
         self.steps = []
         for i, (name, hint) in enumerate(STEPS):
-            btn = StepButton(name, hint if i in PORTED else "Not in the new window yet", "pending")
+            btn = StepButton(name, hint, "pending")
             self.step_group.addButton(btn, i)
             lay.addWidget(btn)
             self.steps.append(btn)
@@ -337,6 +329,7 @@ class MainWindow(QMainWindow):
 
     def show_states(self):
         """The sidebar status of the ported steps."""
+        self.steps[DOWNLOAD].set_status(*download_state(self.job))
         self.steps[FILES].set_status(*jobs.files_state(self.job))
         self.steps[SHEETS].set_status(*jobs.sheets_state(self.job))
         self.steps[METRICS].set_status(*jobs.metrics_state(self.job))
@@ -352,6 +345,7 @@ class MainWindow(QMainWindow):
             self.show_states()
 
     def show_job(self):
+        self.download.refresh()
         self.files.refresh()
         self.sheets.refresh()
         self.metrics.refresh()
