@@ -19,6 +19,7 @@ from . import job as jobs
 from .dialogs import QtAsker
 from .files_step import FilesPage
 from .ge_step import GoogleEarthPage
+from .generate_step import GeneratePage
 from .metrics_step import MetricsPage
 from .sheets_step import SheetsPage
 from .theme import build_qss, ltr, ui_font_family
@@ -33,8 +34,8 @@ STEPS = [  # (name, hint before anything is done)
     ("Generate", "KPI + final report"),
     ("Reply", "Outlook Reply-All"),
 ]
-FILES, SHEETS, METRICS, GOOGLE_EARTH = 1, 2, 3, 4
-PORTED = (FILES, SHEETS, METRICS, GOOGLE_EARTH)
+FILES, SHEETS, METRICS, GOOGLE_EARTH, GENERATE = 1, 2, 3, 4, 5
+PORTED = (FILES, SHEETS, METRICS, GOOGLE_EARTH, GENERATE)
 
 
 # ---------------------------------------------------------------- background work
@@ -49,12 +50,26 @@ class _Task(QRunnable):
         self.fn, self.signals = fn, signals
 
     def run(self):
+        com = _com_init()  # Outlook (the KPI email date) is read from this thread
         try:
             self.fn()
         except Exception:
             self.signals.failed.emit(traceback.format_exc())
         else:
             self.signals.done.emit()
+        finally:
+            if com:
+                com.CoUninitialize()
+
+
+def _com_init():
+    """COM must be set up in each thread that talks to Outlook / Word (pywin32). None if not available."""
+    try:
+        import pythoncom
+    except ImportError:
+        return None
+    pythoncom.CoInitialize()
+    return pythoncom
 
 
 # ---------------------------------------------------------------- window parts
@@ -151,10 +166,21 @@ class StatusBar(QFrame):
 
     def busy(self, text: str):
         self.show_message(text, "info")
+        self.bar.setRange(0, 0)  # moving until the work reports how far it is
         self.bar.show()
+
+    def progress(self, text: str, value):
+        """A step of a long job (main.ProgressWindow.step): text and 0..1 (None = only the text)."""
+        if value is not None:
+            self.bar.setRange(0, 100)
+            self.bar.setValue(int(round(value * 100)))
+        if text:
+            pct = f"  ·  {self.bar.value()}%" if self.bar.maximum() else ""
+            self.show_message(text + pct, "info")
 
     def idle(self):
         self.bar.hide()
+        self.bar.setRange(0, 0)
 
 
 def not_ported_page(name: str) -> QWidget:
@@ -179,6 +205,7 @@ class MainWindow(QMainWindow):
         jobs.restore_word(self.job)
         self.asker = QtAsker(self)  # questions from the logic (column picker, call counting) as Qt dialogs
         self.job.ui = self.asker
+        self.asker.progressed.connect(lambda text, value: self.status.progress(text, value))
         self._busy = False
         self._signals = None
 
@@ -214,6 +241,9 @@ class MainWindow(QMainWindow):
             elif i == GOOGLE_EARTH:
                 self.ge = GoogleEarthPage(self.job, self.run, self.show_job)
                 self.stack.addWidget(self.ge)
+            elif i == GENERATE:
+                self.generate = GeneratePage(self.job, self.run)
+                self.stack.addWidget(self.generate)
             else:
                 self.stack.addWidget(not_ported_page(name))
         self.select(FILES)
@@ -307,6 +337,7 @@ class MainWindow(QMainWindow):
         self.steps[SHEETS].set_status(*jobs.sheets_state(self.job))
         self.steps[METRICS].set_status(*jobs.metrics_state(self.job))
         self.steps[GOOGLE_EARTH].set_status(*jobs.ge_state(self.job))
+        self.steps[GENERATE].set_status(*jobs.generate_state(self.job))
 
     def sheet_picked(self, row: dict):
         """A sheet was picked in the Sheets step: a Drive Test sheet re-reads the metrics."""
@@ -320,6 +351,7 @@ class MainWindow(QMainWindow):
         self.sheets.refresh()
         self.metrics.refresh()
         self.ge.refresh()
+        self.generate.refresh()
         self.header.show_job(self.job)
         self.show_states()
         text, kind = self.job.status

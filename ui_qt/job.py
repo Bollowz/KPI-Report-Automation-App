@@ -54,6 +54,9 @@ class Job:
     show_metrics: bool = False  # a new DT file was loaded: show the Metrics step (tkinter opened its window)
     ui: object = None           # asks the questions (QtAsker); None = no questions
     ge_notice: Notice = None    # result of the last Google Earth export / screenshot
+    result: dict = None         # last Generate run: {title, intro, sections} (tkinter show_results_window)
+    period_warnings: list = field(default_factory=list)  # final-report periods that do not match the Weekly data
+    period_fixed: list = field(default_factory=list)     # [(final path, changes)] after 'Use the Weekly dates'
 
     # ---------- small helpers ----------
     @property
@@ -87,6 +90,7 @@ def load_weekly(job: Job, path: str, dt_path: str = None):
         job.errors.append(("File Read Error", f"Could not read sheets:\n{e}"))
         return
     job.weekly = path
+    job.result, job.ge_notice = None, None  # the last job's results
     job.weekly_sheets = list(sheets)
     job.weekly_sheet = core.match_sheet(sheets, "WEEKLY_CONFIG", "sheet_name")[0]
     find_previous_report(job)  # last year's KPI report decides the report type (2G-3G / 2G-4G)
@@ -638,3 +642,315 @@ def ge_state(job: Job) -> tuple:
     if edited_kmz_done(job):
         return "check", "Screenshot next (②)"
     return "pending", "Export + screenshot"
+
+
+# ---------- Generate (tkinter run_pipeline / generate_final_only) ----------
+def _ask(job: Job, name: str, *args, default=None):
+    """A question to the window (job.ui.<name>), or `default` when there is no window."""
+    fn = getattr(job.ui, name, None)
+    return fn(*args) if fn else default
+
+
+class Progress:
+    """main.ProgressWindow's step / span / close, shown in the window's status bar (job.ui.progress)."""
+
+    def __init__(self, job: Job, title: str):
+        self.job, self.value = job, 0.0
+        _ask(job, "progress", title, 0.0)
+
+    def step(self, text=None, value=None):
+        if value is not None:
+            self.value = max(self.value, min(1.0, float(value)))
+        _ask(self.job, "progress", text or "", self.value)
+
+    def span(self, start: float, end: float):
+        def report(text=None, i=0, n=1):
+            self.step(text, start + (end - start) * (i / n if n else 1))
+        return report
+
+    def close(self):
+        pass
+
+
+def _overwrite(job: Job, path: str) -> bool:
+    return bool(_ask(job, "ask_yes_no", "File Already Exists",
+                     f"This file already exists:\n\n{path}\n\nOverwrite it?", default=True))
+
+
+def _kpi_deliveries(job: Job, folder_name: str):
+    """{year idx: info} of the emails that delivered each year's KPIs ({} + a note if Outlook fails)."""
+    _ask(job, "progress", "Reading the email thread for the date the KPIs arrived...", None)
+    try:
+        return core.find_kpi_delivery_dates(folder_name, core.read_outlook_mails()[0])
+    except Exception as e:
+        return {}, [f"Could not read Outlook for the KPI email date ({e}) - the request dates were left highlighted"]
+
+
+def run_final_report(job: Job) -> str:
+    """tkinter _run_final_report: the EDITED final report. Returns the summary text ('' if none)."""
+    fr = job.final_report
+    job.period_warnings = []  # shown in their own window by the caller
+    if not fr or not os.path.isfile(fr["path"]):
+        return ""
+    try:
+        hit = core.find_ordinal(os.path.basename(fr["output_path"]))
+        out_idx = hit[1] if hit else core.report_ordinal(fr["path"])[0]
+        if not hit and out_idx is not None:
+            out_idx += 1  # name without a year: last year's (text) ordinal + 1
+        if job.target_idx is not None:
+            out_idx = job.target_idx
+        job_folder = os.path.dirname(os.path.abspath(job.weekly.strip() or fr["path"]))
+        deliveries, delivery_notes = _kpi_deliveries(job, os.path.basename(job_folder))
+        res = core.generate_final_report(fr["path"], fr["output_path"], job.target_idx,
+                                         delivery=deliveries.get(out_idx) if out_idx is not None else None,
+                                         dt_path=job.dt.strip() or None, no_dt=core.no_dt_mode())
+        res["warnings"] += delivery_notes
+        saved, problems, notes = core.secure_report_folder(fr["output_path"])
+        fr["saved_path"] = saved
+        weekly = job.weekly.strip()
+        period_text = ""
+        if weekly and os.path.isfile(weekly):
+            wk = core.excel_details(weekly)
+            job.period_warnings = [(os.path.basename(saved), w, (saved, wk["start"], wk["date"]))
+                                   for w in core.check_period_vs_weekly(saved, wk["start"], wk["date"])]
+            if job.period_warnings:
+                period_text = "\n⚠ The period does not match the Weekly data (see the Period Mismatch window)"
+        text = (f"Final report (نهائى) saved to:\n{saved}{period_text}\n{core.describe_final_result(res)}\n"
+                f"{core.describe_ordinal_check(problems, notes)}")
+        return ("⛔ " if problems else "") + text
+    except PermissionError:
+        return f"✗ Final report NOT saved - the file is open in Word, close it and try again:\n{fr['output_path']}"
+    except Exception as e:
+        return f"✗ Final report failed: {e}"
+
+
+def period_fixes(items: list) -> dict:
+    """The (final path, weekly start, weekly end) the 'Use the Weekly dates' button can write, per file."""
+    fixes = {}
+    for it in items:
+        if len(it) > 2 and it[2] and it[2][0] and it[2][1] is not None and it[2][2] is not None:
+            fixes.setdefault(os.path.normcase(it[2][0]), it[2])
+    return fixes
+
+
+def show_period_warnings(job: Job, items: list) -> bool:
+    """tkinter _show_period_warnings: the Period Mismatch window. True if a mismatch is left."""
+    job.period_fixed = []
+    if not items:
+        return False
+    job.period_fixed = _ask(job, "ask_period", items, period_fixes(items), default=[]) or []
+    return not job.period_fixed
+
+
+def _period_fix_items(job: Job, only_path: str = None) -> list:
+    out = []
+    for path, changes in job.period_fixed:
+        if only_path and os.path.normcase(path) != os.path.normcase(only_path):
+            continue
+        out.append(("ok", f"Final report period set to the Weekly dates ({os.path.basename(path)})"))
+        out += [("change", f"Period: {c}") for c in changes] or [("warn", "No period found to change")]
+    return out
+
+
+def apply_period_fix(job: Job, sections: list):
+    """After 'Use the Weekly dates': each section's 'period does not match' warning -> what was changed."""
+    left = {os.path.normcase(p): p for p, _ in job.period_fixed}
+    if not left:
+        return
+    for sec in sections:
+        if not any("Period Mismatch window" in t for _, t in sec["items"]):
+            continue
+        texts = " ".join(t for _, t in sec["items"])
+        mine = [k for k, p in left.items() if os.path.basename(p) in texts] or \
+               ([next(iter(left))] if len(left) == 1 else [])
+        if not mine:
+            continue
+        sec["items"] = [it for it in sec["items"] if "Period Mismatch window" not in it[1]]
+        for k in mine:
+            sec["items"] += _period_fix_items(job, left.pop(k))
+        if sec.get("state") != "fail":
+            sec["state"] = core.items_state(sec["items"])
+    for p in left.values():
+        sections[-1]["items"] += _period_fix_items(job, p)
+
+
+def generate_final_only(job: Job):
+    """tkinter generate_final_only."""
+    fr = job.final_report
+    if not fr:
+        return
+    if os.path.exists(fr["output_path"]) and not _overwrite(job, fr["output_path"]):
+        return
+    prog = Progress(job, "Updating the final report (نهائى)...")
+    summary = run_final_report(job)
+    prog.step("Done", 1.0)
+    ok = not summary.startswith(("✗", "⛔"))
+    period_issue = show_period_warnings(job, job.period_warnings)
+    job.status = (("Final report failed / year check failed.", "warn") if not ok else
+                  ("Final report generated - but the PERIOD does not match the Weekly data.", "check")
+                  if period_issue else ("Final report generated.", "ok"))
+    fin = [it for it in core.result_items(summary) if not (it[0] == "label" and "saved to" in it[1])]
+    sections = [{"title": "Final report (نهائى)", "state": core.items_state(fin), "items": fin}]
+    apply_period_fix(job, sections)
+    n_warn = sum(1 for k, _ in sections[0]["items"] if k == "warn")
+    intro = ("⛔  Final report NOT generated / year check failed" if not ok else
+             f"✓  Final report generated  -  ⚠ {n_warn} thing(s) to check (in red)" if n_warn else
+             "✓  Final report generated")
+    job.result = {"title": "Final Report (نهائى)", "sections": sections, "intro": intro}
+
+
+def generate_report(job: Job):
+    """tkinter run_pipeline: the KPI Word report (+ the final report), then the results."""
+    weekly_path, dt_path, word_path = job.weekly.strip(), job.dt.strip(), job.word.strip()
+    no_dt = core.no_dt_mode()
+    if no_dt:
+        dt_path = ""
+    if not weekly_path or not word_path or not (dt_path or no_dt):
+        job.errors.append(("Missing Files", "Please select the Weekly OSS file, the Drive Test file (or tick "
+                                            "'No Drive Test') and the Word template before running."))
+        return
+    if no_dt:
+        if not job.prev_report and job.template_choice is None:
+            name = _ask(job, "ask_report_type")
+            if not name:
+                return
+            job.template_choice = name
+            update_template(job, reload=False)
+        word_path = job.word.strip()
+        if os.path.basename(word_path).lower() != core.template_file_name(core.active_template()).lower():
+            job.errors.append(("No Drive Test Template",
+                               f"No Drive Test needs the template {core.template_file_name(core.active_template())} "
+                               f"(next to the other templates), but Step 1 has:\n{word_path}"))
+            return
+
+    if not confirm_names(job, lambda: core.match_checks(weekly_path, job.weekly_sheet, dt_path or None,
+                                                         dict(job.dt_sheets))):
+        return
+    selected_weekly_sheet = job.weekly_sheet
+    selected_dt_sheets = dict(job.dt_sheets)
+
+    prev = job.prev_report if (job.prev_report and os.path.isfile(job.prev_report["path"])) else None
+    if prev:
+        output_path = prev["output_path"]
+        if os.path.exists(output_path) and not _overwrite(job, output_path):
+            return
+    else:
+        output_path = core.build_output_path(word_path, dt_path or weekly_path)
+
+    # Final committee report (independent of the Excel data) - generated first, reported at the end
+    fr = job.final_report if (job.final_report and os.path.isfile(job.final_report["path"])) else None
+    final_note = ""
+    job.period_warnings = []
+    if fr:
+        fr.pop("saved_path", None)
+    run_final = bool(fr) and (not os.path.exists(fr["output_path"]) or _overwrite(job, fr["output_path"]))
+    prog = Progress(job, "Generating the KPI report" + (" + final report" if run_final else ""))
+    if run_final:
+        prog.step("Updating the final report (نهائى)...", 0.02)
+        final_note = "\n\n" + run_final_report(job)
+
+    warnings_list = []
+    try:
+        prog.step(f"Reading the Weekly OSS data - {len(config.WEEKLY_CONFIG['charts'])} styled OSS charts "
+                  f"({core.active_template()})...", 0.12)
+        image_map = core.generate_weekly_charts(weekly_path, selected_weekly_sheet, warnings_list,
+                                                parent_root=job.ui,
+                                                progress=prog.span(0.15, 0.65 if not no_dt else 0.75))
+        if no_dt:
+            text_map = {}  # the …_no_kpi template has no drive test placeholders
+        else:
+            prog.step("Reading the Drive Test metrics...", 0.67)
+            text_map = core.extract_dt_metrics(dt_path, selected_dt_sheets, warnings_list, parent_root=job.ui)
+
+        prog.step("Writing the Word report...", 0.8)
+        year_changes = []
+        if prev:
+            filled = core.fill_template(word_path, text_map, image_map)
+            year_changes = core.merge_into_previous_report(prev["path"], output_path, filled, warnings_list,
+                                                           target_idx=job.target_idx, no_dt=no_dt)
+        else:
+            core.populate_word_template(word_path, output_path, text_map, image_map)
+        # Year safety check: file name = text = 'Edited - السنة X' folder (wrong reports are moved out)
+        prog.step("Checking the year in the report and its folder...", 0.92)
+        output_path, problems, notes = core.secure_report_folder(output_path)
+        final_saved = fr.get("saved_path") if fr else None
+        if final_saved and os.path.exists(final_saved) and not problems and \
+                os.path.normcase(os.path.dirname(final_saved)) != os.path.normcase(os.path.dirname(output_path)):
+            problems.append("The KPI report and the final report (نهائى) ended up in different folders:\n"
+                            f"   {os.path.dirname(output_path)}\n   {os.path.dirname(final_saved)}")
+
+        unique_warnings = [w for w in dict.fromkeys(warnings_list) if not w.startswith(core.RED_FLAG)]
+        warn_on_fallback = getattr(config, "COLUMN_MATCHING", {}).get("warn_on_fallback", True)
+        kpi_items = core.file_items(output_path)
+        if year_changes:
+            kpi_items.append(("label", "Changes inside the report:"))
+            kpi_items += [("warn", c[1:].strip()) if c.startswith("⚠") else ("change", c) for c in year_changes]
+        elif prev:
+            kpi_items.append(("note", "No year words were changed inside the report text"))
+        kpi_items += core.result_items(core.describe_ordinal_check(problems, notes))
+        if unique_warnings and warn_on_fallback:
+            kpi_items.append(("label", f"Guessed sheets / columns - please check ({len(unique_warnings)}):"))
+            kpi_items += [core.warning_item(w) for w in unique_warnings]
+        title = "KPI report" + ("  (Weekly data only - no drive test)" if no_dt else "")
+        sections = [{"title": title, "state": core.items_state(kpi_items), "items": kpi_items}]
+        if final_note.strip():
+            fin = [it for it in core.result_items(final_note) if not (it[0] == "label" and "saved to" in it[1])]
+            sections.append({"title": "Final report (نهائى)", "state": core.items_state(fin), "items": fin})
+        failed = any(sec["state"] == "fail" for sec in sections)
+        prog.step("Done", 1.0)
+
+        if failed:
+            job.status = ("Generated - but the YEAR CHECK FAILED, see the message.", "warn")
+            job.result = {"title": "Year Check Failed", "sections": sections,
+                          "intro": "⛔  Report generated - but the YEAR CHECK FAILED (red lines below)"}
+            return
+
+        flags = [w for w in dict.fromkeys(warnings_list) if w.startswith(core.RED_FLAG)]
+        if flags:
+            _ask(job, "show_error", "🚩 RED FLAG - Drive Test calls",
+                 "\n\n".join(flags) + "\n\nThe report was generated - check these numbers.")
+        period_issue = show_period_warnings(job, job.period_warnings if fr else [])
+        apply_period_fix(job, sections)
+
+        n_warn = sum(1 for sec in sections for k, _ in sec["items"] if k == "warn")
+        if n_warn:
+            job.status = (f"Generated - {n_warn} thing(s) to check, see the red lines.", "check")
+            intro = f"✓  Report generated  -  ⚠ {n_warn} thing(s) to check (in red)"
+        elif period_issue:
+            job.status = ("Generated - but the final report PERIOD does not match the Weekly data.", "check")
+            intro = "✓  Report generated  -  the final report period does not match the Weekly data"
+        else:
+            job.status = ("Success! Report generated.", "ok")
+            intro = "✓  Report successfully generated"
+        job.result = {"title": "Report Complete", "sections": sections, "intro": intro}
+
+    except core.ReportAutomationError as e:
+        job.status = ("Failed: Data validation error.", "warn")
+        job.errors.append(("Data / Configuration Error", f"{e}{final_note}"))
+    except Exception as e:
+        job.status = ("Failed: Unexpected error.", "warn")
+        job.errors.append(("Unexpected Error", f"{e}\n\nDetails:\n{traceback.format_exc()}{final_note}"))
+
+
+def generate_ready(job: Job) -> tuple:
+    """(ready, why not) for the Generate button: the files run_pipeline needs."""
+    no_dt = core.no_dt_mode()
+    if not job.has_weekly():
+        return False, "Choose the Weekly OSS file in Files first."
+    if not no_dt and not (job.dt and os.path.isfile(job.dt)):
+        return False, "Load the Drive Test file in Files (or turn on No drive test)."
+    if not (job.word and os.path.isfile(job.word)):
+        return False, "Choose the Word template in Files."
+    return True, ""
+
+
+def generate_state(job: Job) -> tuple:
+    """Sidebar status of the Generate step."""
+    r = job.result
+    if r:
+        states = {sec["state"] for sec in r["sections"]}
+        if "fail" in states:
+            return "fail", "Year check failed"
+        n = sum(1 for sec in r["sections"] for k, _ in sec["items"] if k == "warn")
+        return ("check", f"Generated - {n} to check") if n else ("done", "Generated")
+    return ("pending", "Ready to generate") if generate_ready(job)[0] else ("pending", "KPI + final report")

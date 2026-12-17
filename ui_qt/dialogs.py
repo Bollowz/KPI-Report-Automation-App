@@ -13,6 +13,9 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+import pandas as pd
+
+import config
 import main as core
 
 from .theme import ltr
@@ -190,9 +193,92 @@ class ReviewDialog(_Dialog):
         self.accept()
 
 
+class ReportTypeDialog(_Dialog):
+    """tkinter ask_report_type: 2G-3G or 2G-4G when nothing tells the type (no DT file, no last year's report)."""
+
+    def __init__(self, parent):
+        super().__init__(parent, "Report Type", width=480)
+        self.choice = None
+        self.lay.addWidget(label("There is no Drive Test file and no last year's KPI report to tell the report type "
+                                 "from. Which report is this?", "noticeText", wrap=True))
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        for name in config.TEMPLATES:
+            b = QPushButton(name)
+            b.setObjectName("primary")
+            b.clicked.connect(lambda _=False, n=name: self._pick(n))
+            row.addWidget(b)
+        row.addStretch(1)
+        cancel = QPushButton("Cancel")
+        cancel.setObjectName("secondary")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        self.lay.addLayout(row)
+
+    def _pick(self, name):
+        self.choice = name
+        self.accept()
+
+
+class PeriodDialog(_Dialog):
+    """
+    tkinter _show_period_warnings: the final report's period does not match the Weekly data. 'Use the Weekly
+    dates' writes them into the final report (main.set_final_period); `fixed` = [(path, changes)] it made.
+    """
+
+    def __init__(self, parent, items: list, fixes: dict):
+        super().__init__(parent, "Period Mismatch", width=680)
+        self.fixes, self.fixed = fixes, []
+        gap = config.FINAL_REPORT.get("period_max_gap_days", 7)
+        lines = []
+        for it in items:
+            lines += [("bad", it[0])] + [("detail", t) for t in str(it[1]).splitlines() if t.strip()]
+        self.lay.addWidget(SeverityCard(
+            "warn", "", title=f"The final report (نهائي) period does not match the Weekly OSS data ({gap}+ days apart)",
+            lines=lines))
+        dates = sorted({(core._d(pd.Timestamp(s).date()), core._d(pd.Timestamp(e).date()))
+                        for _, s, e in fixes.values()})
+        hint = ("The reports were still generated. Check the Weekly file (missing weeks?), or press the blue button "
+                f"to write the Weekly dates ({', '.join(f'{s} → {e}' for s, e in dates)}) into the final report "
+                f"instead." if fixes else
+                "The reports were still generated. Check the Weekly file (missing weeks?) or the period written in "
+                "the final report.")
+        self.lay.addWidget(label(hint, "hint", wrap=True))
+        row = QHBoxLayout()
+        row.addStretch(1)
+        if fixes:
+            use = QPushButton("📅  Use the Weekly dates in the final report")
+            use.setObjectName("primary")
+            use.clicked.connect(self._use_weekly)
+            row.addWidget(use)
+        keep = QPushButton("Keep as it is")
+        keep.setObjectName("secondary")
+        keep.setDefault(not fixes)
+        keep.clicked.connect(self.reject)
+        row.addWidget(keep)
+        self.lay.addLayout(row)
+
+    def _use_weekly(self):
+        done = []
+        for path, start, end in self.fixes.values():
+            try:
+                changes = core.set_final_period(path, start, end)
+            except PermissionError:
+                QMessageBox.critical(self, "File Is Open", f"Close this file in Word and press the button again:\n\n"
+                                                           f"{path}")
+                return
+            except Exception as e:
+                QMessageBox.critical(self, "Period Not Changed", f"{os.path.basename(path)}:\n{e}")
+                return
+            done.append((path, changes))
+        self.fixed = done
+        self.accept()
+
+
 class QtAsker(QObject):
-    """The `parent_root` main.py's logic gets from the Qt window: ask_column / ask_call_counting."""
+    """The `parent_root` main.py's logic gets from the Qt window: ask_column / ask_call_counting / ...."""
     _ask = Signal(object)
+    progressed = Signal(str, object)  # (text, 0..1 or None): the status bar's progress (never waits)
 
     def __init__(self, window):
         super().__init__()
@@ -238,6 +324,29 @@ class QtAsker(QObject):
         def ask():
             path, _ = QFileDialog.getOpenFileName(self.window, title, folder, filters)
             return os.path.normpath(path) if path else ""
+        return self._call(ask)
+
+    def progress(self, text: str, value=None):
+        self.progressed.emit(text or "", value)
+
+    def ask_yes_no(self, title: str, text: str) -> bool:
+        return self._call(lambda: QMessageBox.question(self.window, title, text) == QMessageBox.Yes)
+
+    def show_error(self, title: str, text: str):
+        self._call(lambda: QMessageBox.critical(self.window, title, text))
+
+    def ask_report_type(self):
+        def ask():
+            d = ReportTypeDialog(self.window)
+            d.exec()
+            return d.choice
+        return self._call(ask)
+
+    def ask_period(self, items: list, fixes: dict) -> list:
+        def ask():
+            d = PeriodDialog(self.window, items, fixes)
+            d.exec()
+            return d.fixed
         return self._call(ask)
 
     def ask_call_counting(self, file_label, analysis, raw_text, dedup_text):
