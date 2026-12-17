@@ -4,7 +4,8 @@ load the Weekly file, find last year's KPI and final reports, the Drive Test fil
 
 Same rules as the tkinter app: every decision is made by main.py's own functions. This module only keeps the
 results in a Job object instead of in tkinter widgets, so it can run in a worker thread (no widgets touched here).
-Not here yet: the Drive Test metrics (Metrics step) - a loaded DT file only gets its sheets matched.
+Questions the logic asks mid-way (a column it cannot match, call events logged twice) go to `job.ui`, the
+window's QtAsker (main.ask_column / main.choose_call_counting).
 """
 import os
 from dataclasses import dataclass, field
@@ -46,6 +47,10 @@ class Job:
     template_note: tuple = None  # (style, text): Word template switched / not found
     status: tuple = ("Ready. Choose the Weekly OSS file to begin.", "note")  # (text, kind) for the status bar
     errors: list = field(default_factory=list)  # [(title, message)] to show in a message box
+    metrics: dict = None       # {path, metrics, flags, warnings, checks, template} of the loaded DT file
+    metrics_error: str = ""    # why the metrics could not be read
+    show_metrics: bool = False  # a new DT file was loaded: show the Metrics step (tkinter opened its window)
+    ui: object = None           # asks the questions (QtAsker); None = no questions
 
     # ---------- small helpers ----------
     @property
@@ -174,6 +179,8 @@ def update_template(job: Job, dt_path: str = None, reload: bool = False) -> bool
         if job.weekly_sheets:
             job.weekly_sheet = core.match_sheet(job.weekly_sheets, "WEEKLY_CONFIG", "sheet_name")[0]
         match_dt_sheets(job, keep=not (reload and job.dt_sheet_names))
+        if reload and job.dt and os.path.isfile(job.dt) and not core.no_dt_mode():
+            extract_metrics(job)
     return changed
 
 
@@ -215,7 +222,49 @@ def load_dt(job: Job, path: str, decide: bool = True) -> bool:
         update_template(job, dt_path=path)
     match_dt_sheets(job)
     job.dt_message = f"✎ Renamed with its drive date: {renamed[1]}" if renamed else ""
-    job.status = (f"Drive Test report loaded: {os.path.basename(path)}", "info")
+    if not extract_metrics(job):
+        return False
+    if decide:
+        job.show_metrics = True
+    if renamed:
+        job.status = (job.status[0] + f"   ✎ Renamed with its drive date: {renamed[1]}", job.status[1])
+    return True
+
+
+def extract_metrics(job: Job) -> bool:
+    """
+    The Drive Test values of the loaded file with its chosen sheets (tkinter load_dt_file / Step 3 preview).
+    False if they could not be read (the reason is in job.errors and job.metrics_error).
+    """
+    job.metrics, job.metrics_error = None, ""
+    if not job.dt or core.no_dt_mode():
+        return True
+    selected = dict(job.dt_sheets)
+    warnings = []
+    try:
+        metrics = core.extract_dt_metrics(job.dt, selected, warnings, parent_root=job.ui)
+    except core.ReportAutomationError as e:
+        job.metrics_error = str(e)
+        job.errors.append(("Data / Configuration Error", str(e)))
+        job.status = ("The Drive Test values could not be read - see Metrics.", "warn")
+        return False
+    except Exception as e:
+        job.metrics_error = f"Could not read Drive Test sheets:\n{e}"
+        job.errors.append(("File Read Error", job.metrics_error))
+        job.status = ("The Drive Test values could not be read - see Metrics.", "warn")
+        return False
+    job.dt_sheets.update(selected)  # the 2G-4G reader may have used another sheet
+    flags = [w for w in dict.fromkeys(warnings) if w.startswith(core.RED_FLAG)]
+    rest = [w for w in dict.fromkeys(warnings) if not w.startswith(core.RED_FLAG)]
+    job.metrics = {"path": job.dt, "metrics": metrics, "flags": flags, "warnings": rest,
+                   "checks": core.metric_checks(metrics), "template": core.active_template()}
+    if flags:
+        job.status = (f"🚩 RED FLAG - {len(flags)} call rate(s) above "
+                      f"{config.DT_CONFIG['thresholds'].get('red_flag_pct', 10):g}%, see Metrics", "warn")
+    elif rest:
+        job.status = (f"Loaded with {len(rest)} column fallback notice(s), see Metrics.", "check")
+    else:
+        job.status = ("Drive Test report loaded and its metrics read.", "info")
     return True
 
 
@@ -233,7 +282,8 @@ def autofill_dt(job: Job):
         return
     if load_dt(job, dt_path):
         job.dt_state = ("ok", "✓ Autofilled")
-        job.status = (f"Drive Test report autofilled: {os.path.basename(job.dt)}", "ok")
+        if not (job.metrics and job.metrics["flags"]):  # a red flag stays the message
+            job.status = (f"Drive Test report autofilled: {os.path.basename(job.dt)}", "ok")
 
 
 def choose_dt(job: Job, path: str):
@@ -249,6 +299,7 @@ def set_no_dt(job: Job, on: bool):
     core.set_no_dt(on)
     if on:
         job.dt, job.dt_message = "", ""
+        job.metrics, job.metrics_error = None, ""
         job.dt_state = ("info", "Not needed")
         job.status = ("No Drive Test: the report is made from the Weekly data only.", "info")
         update_template(job)
@@ -403,3 +454,23 @@ def sheets_state(job: Job) -> tuple:
     if not job.dt and not core.no_dt_mode():
         return "check", "No Drive Test file yet"
     return "done", "All sheets known"
+
+
+# ---------- Metrics step (tkinter Step 3 + the big metrics window) ----------
+def metrics_state(job: Job) -> tuple:
+    """Sidebar status of the Metrics step: ('done' | 'check' | 'fail' | 'pending', hint)."""
+    if core.no_dt_mode() and job.has_weekly():
+        return "done", "Not needed (no drive test)"
+    if job.metrics_error:
+        return "fail", "Could not be read"
+    m = job.metrics
+    if not m:
+        return "pending", "Drive test values"
+    n_bad = sum(1 for c in m["checks"] if c[3] is False)
+    if m["flags"]:
+        return "fail", f"🚩 {len(m['flags'])} red flag(s)"
+    if n_bad:
+        return "fail", f"{n_bad} above the thresholds"
+    if any(c[3] is None for c in m["checks"]) or any(not w.startswith(core.MINOR) for w in m["warnings"]):
+        return "check", "Something to check"
+    return "done", "All within the thresholds"

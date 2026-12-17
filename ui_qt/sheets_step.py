@@ -58,7 +58,7 @@ class SheetRow(QWidget):
 
 
 class SheetsPage(QWidget):
-    """The Sheets step. on_change() tells the main window (sidebar status) that a sheet was picked."""
+    """The Sheets step. on_change(row) tells the main window that a sheet was picked."""
 
     def __init__(self, job: jobs.Job, on_change):
         super().__init__()
@@ -102,7 +102,7 @@ class SheetsPage(QWidget):
             return
         jobs.set_sheet(self.job, row["section"], row["key"], name)
         self.refresh()
-        self.on_change()
+        self.on_change(row)
 
     def refresh(self):
         job = self.job

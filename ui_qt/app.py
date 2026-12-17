@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
 )
 
 from . import job as jobs
+from .dialogs import QtAsker
 from .files_step import FilesPage
+from .metrics_step import MetricsPage
 from .sheets_step import SheetsPage
 from .theme import build_qss, ltr, ui_font_family
 from .widgets import SeverityCard, StepButton, card, label, page_shell, set_prop, shadow
@@ -30,8 +32,8 @@ STEPS = [  # (name, hint before anything is done)
     ("Generate", "KPI + final report"),
     ("Reply", "Outlook Reply-All"),
 ]
-FILES, SHEETS = 1, 2
-PORTED = (FILES, SHEETS)
+FILES, SHEETS, METRICS = 1, 2, 3
+PORTED = (FILES, SHEETS, METRICS)
 
 
 # ---------------------------------------------------------------- background work
@@ -174,6 +176,8 @@ class MainWindow(QMainWindow):
         self.resize(1320, 860)
         self.job = jobs.Job()
         jobs.restore_word(self.job)
+        self.asker = QtAsker(self)  # questions from the logic (column picker, call counting) as Qt dialogs
+        self.job.ui = self.asker
         self._busy = False
         self._signals = None
 
@@ -201,8 +205,11 @@ class MainWindow(QMainWindow):
                 self.files = FilesPage(self.job, self.run)
                 self.stack.addWidget(self.files)
             elif i == SHEETS:
-                self.sheets = SheetsPage(self.job, self.show_states)
+                self.sheets = SheetsPage(self.job, self.sheet_picked)
                 self.stack.addWidget(self.sheets)
+            elif i == METRICS:
+                self.metrics = MetricsPage(self.job)
+                self.stack.addWidget(self.metrics)
             else:
                 self.stack.addWidget(not_ported_page(name))
         self.select(FILES)
@@ -277,6 +284,10 @@ class MainWindow(QMainWindow):
         for title, msg in errors:
             QMessageBox.warning(self, title, msg)
         self.show_job()
+        if self.job.show_metrics:  # a new Drive Test file: its values first (tkinter opened its metrics window)
+            self.job.show_metrics = False
+            if self.job.metrics:
+                self.select(METRICS)
         self.job_changed.emit()
 
     def _failed(self, details: str):
@@ -290,10 +301,19 @@ class MainWindow(QMainWindow):
         """The sidebar status of the ported steps."""
         self.steps[FILES].set_status(*jobs.files_state(self.job))
         self.steps[SHEETS].set_status(*jobs.sheets_state(self.job))
+        self.steps[METRICS].set_status(*jobs.metrics_state(self.job))
+
+    def sheet_picked(self, row: dict):
+        """A sheet was picked in the Sheets step: a Drive Test sheet re-reads the metrics."""
+        if row["section"] == "DT_CONFIG" and self.job.dt and not jobs.core.no_dt_mode():
+            self.run("Reading the Drive Test values…", lambda: jobs.extract_metrics(self.job))
+        else:
+            self.show_states()
 
     def show_job(self):
         self.files.refresh()
         self.sheets.refresh()
+        self.metrics.refresh()
         self.header.show_job(self.job)
         self.show_states()
         text, kind = self.job.status

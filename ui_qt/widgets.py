@@ -132,7 +132,8 @@ class StepButton(QPushButton):
     """One sidebar step: number, name, hint and a status badge (✓ done / ! check / • pending)."""
 
     STATUS = {"done": ("✓", "#1E7B34", "#E4F3E8"), "check": ("!", "#B25900", "#FFF0DE"),
-              "pending": ("•", "#8A98A3", "#EEF2F5"), "current": ("•", "#FFFFFF", PRIMARY)}
+              "pending": ("•", "#8A98A3", "#EEF2F5"), "current": ("•", "#FFFFFF", PRIMARY),
+              "fail": ("✕", "#FFFFFF", "#C62828")}
 
     def __init__(self, name: str, hint: str, status: str):
         super().__init__()
@@ -169,6 +170,7 @@ class StepButton(QPushButton):
 LINE_STYLES = {
     "out":    (INK, 600, False, 0),        # '→ Output: ...'
     "warn":   ("#B25900", 600, False, 0),  # '⚠ ...'
+    "bad":    ("#C62828", 700, False, 0),  # the alarming line of a question (red, as in tkinter)
     "new":    (PRIMARY, 600, False, 0),    # '🆕 First-year job ...'
     "note":   (MUTED, 400, True, 0),       # '(...)'
     "detail": ("#42525C", 400, False, 16), # the year words found inside the report
@@ -233,23 +235,24 @@ class SeverityCard(QFrame):
 
 
 class MetricTile(QFrame):
-    """Threshold check as a tile: name, big value, limit underneath, pass / fail pill."""
+    """Threshold check as a tile: name, big value, limit underneath, pass / fail / no data pill."""
 
-    def __init__(self, name: str, value: str, unit: str, limit: str, passed: bool, tech: str):
+    def __init__(self, name: str, value: str, unit: str, limit: str, passed, tech: str = ""):
         super().__init__()
         self.setObjectName("tile")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 14, 16, 14)
         lay.setSpacing(6)
         top = QHBoxLayout()
-        top.addWidget(label(name, "tileName"))
-        top.addStretch(1)
-        top.addWidget(pill(tech, "info"))
+        top.addWidget(label(name, "tileName", wrap=True), 1, Qt.AlignTop)
+        if tech:
+            top.addWidget(pill(tech, "info"), 0, Qt.AlignTop)
         lay.addLayout(top)
+        lay.addStretch(1)
         row = QHBoxLayout()
         row.setSpacing(5)
         v = label(value, "tileValue")
-        v.setStyleSheet(f"color: {'#1E7B34' if passed else '#C62828'};")
+        v.setStyleSheet(f"color: {'#1E7B34' if passed else '#C62828' if passed is False else MUTED};")
         row.addWidget(v, 0, Qt.AlignBottom)
         row.addWidget(label(unit, "tileUnit"), 0, Qt.AlignBottom)
         row.addStretch(1)
@@ -257,9 +260,10 @@ class MetricTile(QFrame):
         bottom = QHBoxLayout()
         bottom.addWidget(label(f"Limit {limit}", "tileLimit"))
         bottom.addStretch(1)
-        bottom.addWidget(pill("✓ Pass" if passed else "✕ Fail", "ok" if passed else "warn"))
+        bottom.addWidget(pill(*{True: ("✓ Pass", "ok"), False: ("✕ Fail", "warn"), None: ("? No data", "check")}
+                              [passed]))
         lay.addLayout(bottom)
-        if not passed:
+        if passed is False:
             self.setStyleSheet("#tile { border: 1px solid #F1B5B0; background: #FFFAF9; }")
         shadow(self, blur=18, dy=2, alpha=18)
 

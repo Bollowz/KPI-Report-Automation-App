@@ -161,6 +161,10 @@ QPushButton#ghost:hover {{ background: #EAF2F6; border-radius: 8px; }}
 QComboBox {{ background: #FFFFFF; border: 1px solid #C9D6DE; border-radius: 9px; padding: 6px 12px;
             font-size: 13px; min-height: 22px; }}
 QComboBox:hover {{ border-color: {PRIMARY}; }}
+QCheckBox {{ spacing: 9px; font-size: 12px; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #9FB0BC; border-radius: 4px; background: #FFFFFF; }}
+QCheckBox::indicator:hover {{ border-color: {PRIMARY}; }}
+QCheckBox::indicator:checked {{ background: {PRIMARY}; border-color: {PRIMARY}; image: url("{ICONS}/check.svg"); }}
 QComboBox:disabled {{ background: #F4F7F9; color: #8A98A3; border-color: #DDE4E9; }}
 QComboBox::drop-down {{ border: none; width: 30px; }}
 QComboBox::down-arrow {{ image: url("{ICONS}/chevron-down.svg"); width: 12px; height: 12px; }}

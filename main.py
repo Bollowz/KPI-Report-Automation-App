@@ -116,6 +116,20 @@ class ReportAutomationError(Exception):
 
 
 # ==========================================
+# QUESTIONS ASKED MID-WAY BY THE REPORT LOGIC (UI callbacks)
+# ==========================================
+# The logic functions take `parent_root`: a tkinter root (the questions open as tkinter dialogs below), or any
+# object with ask_column(...) / ask_call_counting(...) methods (the new PySide6 window, ui_qt), or None (no
+# questions: a missing column is an error, call counting stays 'raw').
+def ask_column(parent_root, file_label: str, sheet_name: str, metric_key: str, aliases_tried: list,
+               available_cols: list) -> tuple:
+    """(column, remember?) or (None, False) if cancelled."""
+    if hasattr(parent_root, "ask_column"):
+        return parent_root.ask_column(file_label, sheet_name, metric_key, aliases_tried, available_cols)
+    return prompt_user_for_column(parent_root, file_label, sheet_name, metric_key, aliases_tried, available_cols)
+
+
+# ==========================================
 # INTERACTIVE COLUMN PICKER DIALOG (FALLBACK)
 # ==========================================
 def prompt_user_for_column(
@@ -725,7 +739,7 @@ def resolve_columns(
 
         # Tier 3: Interactive User Selection Popup
         if prompt_on_missing and parent_root is not None:
-            chosen_col, should_save = prompt_user_for_column(
+            chosen_col, should_save = ask_column(
                 parent_root, file_label, sheet_name, logical_key, aliases, row1_cols
             )
             if chosen_col:
@@ -1464,6 +1478,16 @@ def choose_call_counting(dt_path: str, file_label: str, analysis, raw_text: str,
         return CALL_METHOD_CHOICES[key]
     if not raw_fails or parent_root is None:
         return "raw"
+    if hasattr(parent_root, "ask_call_counting"):
+        choice = parent_root.ask_call_counting(file_label, analysis, raw_text, dedup_text)
+    else:
+        choice = _tk_call_counting_dialog(parent_root, file_label, analysis, raw_text, dedup_text)
+    CALL_METHOD_CHOICES[key] = choice
+    return choice
+
+
+def _tk_call_counting_dialog(parent_root, file_label: str, analysis, raw_text: str, dedup_text: str) -> str:
+    """The tkinter question of choose_call_counting: 'dedup' or 'raw' (closing the window = 'raw')."""
     choice = {"v": "raw"}
     win = tk.Toplevel(parent_root)
     win.title("Drive Test Anomaly - Call Events Logged Twice")
@@ -1501,7 +1525,6 @@ def choose_call_counting(dt_path: str, file_label: str, analysis, raw_text: str,
              font=("Segoe UI", 8, "italic"), anchor="w").pack(fill="x", padx=18, pady=(6, 12))
     win.protocol("WM_DELETE_WINDOW", lambda: pick("raw"))
     parent_root.wait_window(win)
-    CALL_METHOD_CHOICES[key] = choice["v"]
     return choice["v"]
 
 
