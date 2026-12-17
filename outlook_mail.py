@@ -228,14 +228,54 @@ def restrict_recipients(mail, allowed_domains: list):
     return kept, removed
 
 
-def open_reply_all(mail_item, attachments: list, body_text: str, allowed_domains=None) -> dict:
+OL_TO, OL_CC = 1, 2
+
+
+def arrange_to_cc(mail, to_addresses: list, allowed_domains=None) -> list:
+    """
+    Only these addresses in 'To' (added when the thread doesn't have them - if their domain is allowed);
+    everyone else from 'To' moves to 'CC'. BCC is left alone. Returns notes ('added ...').
+    """
+    wanted = [a.strip().lower() for a in to_addresses if a and "@" in a]
+    allowed = [d.lower().lstrip("@") for d in (allowed_domains or [])]
+    found, notes = set(), []
+    for i in range(1, mail.Recipients.Count + 1):
+        rec = mail.Recipients.Item(i)
+        addr = recipient_smtp(rec).lower()
+        if addr in wanted:
+            rec.Type = OL_TO
+            found.add(addr)
+        elif rec.Type == OL_TO:
+            rec.Type = OL_CC
+    for addr in wanted:
+        if addr in found:
+            continue
+        if allowed and addr.rsplit("@", 1)[-1] not in allowed:
+            notes.append(f"{addr} was not added to 'To' - not an allowed domain")
+            continue
+        rec = mail.Recipients.Add(addr)
+        rec.Type = OL_TO
+        notes.append(f"{addr} was not in the thread - added to 'To'")
+    try:
+        mail.Recipients.ResolveAll()
+    except Exception:
+        pass
+    return notes
+
+
+def open_reply_all(mail_item, attachments: list, body_text: str, allowed_domains=None, to_only=None) -> dict:
     """
     Opens a Reply-All window with the files attached and the text above the quoted email (and signature).
     allowed_domains: recipients outside these domains are removed BEFORE the window opens.
-    Returns {reply, kept, removed}.
+    to_only: these addresses are the only 'To' recipients; everyone else (still allowed) goes to 'CC'.
+    Returns {reply, kept, removed, notes}.
     """
     reply = mail_item.ReplyAll()
     kept, removed = restrict_recipients(reply, allowed_domains) if allowed_domains else ([], [])
+    notes = arrange_to_cc(reply, to_only, allowed_domains) if to_only else []
+    if to_only and allowed_domains:  # the new 'To' list: nothing outside the domains
+        kept, removed_late = restrict_recipients(reply, allowed_domains)
+        removed += removed_late
     for path in attachments:
         reply.Attachments.Add(os.path.abspath(path))
     reply.Display(False)  # shows the window and inserts the user's signature
@@ -255,4 +295,4 @@ def open_reply_all(mail_item, attachments: list, body_text: str, allowed_domains
         reply.GetInspector.Activate()  # bring the reply window to the front
     except Exception:
         pass
-    return {"reply": reply, "kept": kept, "removed": removed}
+    return {"reply": reply, "kept": kept, "removed": removed, "notes": notes}

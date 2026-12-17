@@ -378,6 +378,8 @@ OUTLOOK = {
     "max_emails_scanned": 500,
     # Reply-All: To / CC / BCC addresses outside these domains are ALWAYS removed (e.g. the contractor's people)
     "allowed_reply_domains": ["tra.gov.eg"],
+    # Reply-All: only these people in 'To' (added if the thread doesn't have them); everyone else goes to 'CC'
+    "reply_to_only": ["aabdelhafiz@tra.gov.eg"],
     # Second deliverable .docx: its name must contain this word (plus _EDITED)
     "final_report_keyword": "نهائى",
     # The email (or quoted reply) that delivered a year's KPIs: its 'Sent' date fills the two request dates of
@@ -502,3 +504,7 @@ USO = {
     "min_score": 0.75,      # name similarity needed to accept a match (0..1)
     "tie_margin": 0.05      # different projects scoring this close -> you are asked to choose
 }
+
+# Drive Test sheets / dates this many days apart or less (e.g. a drive spread over two days) are a yellow note,
+# not a red warning
+DT_MINOR_DATE_GAP_DAYS = 2

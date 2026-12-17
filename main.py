@@ -29,6 +29,42 @@ from docx.oxml.ns import qn
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
 
 import config
+
+
+# ==========================================
+# SHARP TEXT ON SCALED SCREENS (125% / 150%)
+# ==========================================
+def enable_dpi_awareness():
+    """
+    Tells Windows the app draws itself at the screen's real resolution. Without it, at 125% / 150% display
+    scaling Windows stretches the whole window like a picture and every text looks blurry. Call before tk.Tk().
+    """
+    import ctypes
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # system DPI aware
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+
+def S(n: float) -> int:
+    """
+    A size in pixels at 100% -> the same size on this screen (e.g. x1.25 at 125% scaling).
+    Read on every call: only right once enable_dpi_awareness() ran (before that Windows always says 100%).
+    """
+    try:
+        import ctypes
+        scale = max(1.0, ctypes.windll.user32.GetDpiForSystem() / 96.0)
+    except Exception:
+        scale = 1.0
+    return int(round(n * scale))
+
+
+def geo(w: int, h: int) -> str:
+    """'WxH' window size, scaled like S()."""
+    return f"{S(w)}x{S(h)}"
 import google_earth
 import outlook_mail
 
@@ -97,7 +133,7 @@ def prompt_user_for_column(
     """
     dialog = tk.Toplevel(parent_root)
     dialog.title("Column Mapping Required")
-    dialog.geometry("540x310")
+    dialog.geometry(geo(540, 310))
     dialog.resizable(False, False)
     dialog.transient(parent_root)
     dialog.grab_set()
@@ -191,10 +227,10 @@ def review_match_guesses(parent_root, guesses: list):
     """
     win = tk.Toplevel(parent_root)
     win.title("Confirm New Sheet / Column Names")
-    win.geometry("940x560")
+    win.geometry(geo(940, 560))
     win.transient(parent_root)
     win.grab_set()
-    tk.Label(win, justify="left", anchor="w", font=("Segoe UI", 9), wraplength=900,
+    tk.Label(win, justify="left", anchor="w", font=("Segoe UI", 9), wraplength=S(900),
              text="These names are not in your lists yet. Check each one: keep the suggestion if it is right, "
                   "or pick the correct one from the dropdown.\nEverything you confirm is saved to "
                   "learned_aliases.json, so next time it is matched without asking.").pack(fill="x", padx=12, pady=8)
@@ -219,7 +255,7 @@ def review_match_guesses(parent_root, guesses: list):
         tk.Label(box, text=_guess_title(g), font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x")
         known = (sheet_names_for(g["section"], g["key"]) if g["type"] == "sheet"
                  else config_alias_list(g["section"], g["key"]))
-        tk.Label(box, anchor="w", justify="left", fg="#555555", font=("Segoe UI", 8), wraplength=880,
+        tk.Label(box, anchor="w", justify="left", fg="#555555", font=("Segoe UI", 8), wraplength=S(880),
                  text=f"Your names: {', '.join(repr(n) for n in known)}\nFile(s): {', '.join(g['files'])}").pack(fill="x")
         line = tk.Frame(box)
         line.pack(fill="x", pady=(4, 0))
@@ -268,6 +304,7 @@ _RESULT_STYLES = {  # kind -> (prefix, color, font[, background])
     "ok":      ("✓  ", "#1E7B34", ("Segoe UI", 11, "bold")),
     "info":    ("ℹ  ", "#0F5C7E", ("Segoe UI", 10)),
     "warn":    ("⚠  ", "#C62828", ("Segoe UI", 11, "bold"), "#FDECEA"),
+    "caution": ("⚠  ", "#7A5C00", ("Segoe UI", 10), "#FFF6CC"),  # minor: worth a look, not alarming
     "problem": ("⛔  ", "#FFFFFF", ("Segoe UI", 11, "bold"), "#C62828"),
     "note":    ("ℹ  ", "#6B6B6B", ("Segoe UI", 9)),
     "next":    ("➜  ", "#0F5C7E", ("Segoe UI", 11, "bold")),
@@ -294,6 +331,49 @@ def _merge_repeats(items: list) -> list:
     return [(k, t + (f"   (×{counts[(k, t)]})" if counts[(k, t)] > 1 else "")) for k, t in counts]
 
 
+class RichNotice(tk.Frame):
+    """
+    A multi-line notice (Step 1) styled line by line - drop-in for a Label: .config(text=..., fg=...).
+    '✓ ...' / '⚠ ... NOT found' = title (bigger, bold, in fg), '→' = output line, '⚠' = orange, '🆕' = blue bold,
+    '(...)' = grey note, deeper lines = details.
+    """
+
+    def __init__(self, master, wraplength=1000, **kw):
+        super().__init__(master, **kw)
+        self.wraplength = wraplength
+        self._text, self._fg = "", "#333333"
+
+    def config(self, cnf=None, text=None, fg=None, **kw):
+        if text is None and fg is None:
+            return super().config(cnf, **kw)
+        self._text = self._text if text is None else text
+        self._fg = self._fg if fg is None else fg
+        for w in self.winfo_children():
+            w.destroy()
+        for i, line in enumerate(self._text.splitlines()):
+            s = line.strip()
+            if not s:
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if i == 0:
+                font, color, pad = ("Segoe UI", 11, "bold"), self._fg, 0
+            elif s.startswith("→"):
+                font, color, pad = ("Segoe UI", 10, "bold"), "#1A1A1A", 22
+            elif s.startswith("🆕"):
+                font, color, pad = ("Segoe UI", 10, "bold"), "#0F5C7E", 22
+            elif s.startswith("⚠"):
+                font, color, pad = ("Segoe UI", 10, "bold"), "#B25900", 22
+            elif s.startswith("("):
+                font, color, pad = ("Segoe UI", 9, "italic"), "#6B6B6B", 22
+            else:
+                font, color, pad = ("Segoe UI", 9), "#333333", 22 if indent <= 5 else 44
+            tk.Label(self, text=ltr_text(s), font=font, fg=color, justify="left", anchor="w",
+                     wraplength=self.wraplength).pack(anchor="w", padx=(pad, 0), pady=(0 if i else 2, 1))
+        return None
+
+    configure = config
+
+
 class ProgressWindow:
     """
     A small window with a progress bar for long jobs (download, report generation):
@@ -315,8 +395,8 @@ class ProgressWindow:
         tk.Label(self.win, text=title, font=("Segoe UI", 12, "bold"), fg="#0F5C7E", bg="white",
                  anchor="w").pack(fill="x", padx=18, pady=(14, 4))
         style = ttk.Style(self.win)
-        style.configure("Job.Horizontal.TProgressbar", troughcolor="#E6EEF2", background="#0F8A5F", thickness=18)
-        self.bar = ttk.Progressbar(self.win, length=460, maximum=100, mode="determinate",
+        style.configure("Job.Horizontal.TProgressbar", troughcolor="#E6EEF2", background="#0F8A5F", thickness=S(18))
+        self.bar = ttk.Progressbar(self.win, length=S(460), maximum=100, mode="determinate",
                                    style="Job.Horizontal.TProgressbar")
         self.bar.pack(fill="x", padx=18, pady=4)
         row = tk.Frame(self.win, bg="white")
@@ -330,6 +410,9 @@ class ProgressWindow:
         x = parent_root.winfo_rootx() + (parent_root.winfo_width() - self.win.winfo_width()) // 2
         y = parent_root.winfo_rooty() + 60
         self.win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self.win.deiconify()
+        self.win.lift()
+        self.win.update()  # really shown now (the app is busy until the job ends)
         self._refresh()
 
     def step(self, text=None, value=None):
@@ -340,6 +423,7 @@ class ProgressWindow:
             self.value = max(self.value, min(1.0, float(value)))
         if text:
             self.text.config(text=text if len(text) <= 70 else text[:67] + "...")
+        self.win.lift()  # stays visible in front of the busy main window
         self._refresh()
 
     def span(self, start: float, end: float):
@@ -358,6 +442,32 @@ class ProgressWindow:
             self.win.destroy()
 
 
+def fit_window_to_text(win, box, min_height: int = 260, tries: int = 40):
+    """
+    Shrinks (or grows) a window so its Text box shows all its content without empty space below - at most the
+    screen's height (then it scrolls). Waits until the window is on screen: before that the box is a few pixels
+    wide and the text would measure far too tall.
+    """
+    def fit(left=tries):
+        if not win.winfo_exists():
+            return
+        if (not box.winfo_ismapped() or box.winfo_width() < 100) and left:
+            win.after(40, lambda: fit(left - 1))
+            return
+        try:
+            ypix = box.count("1.0", "end", "update", "ypixels")  # update: lay out every line first
+            ypix = ypix[0] if isinstance(ypix, tuple) else int(ypix or 0)
+        except tk.TclError:
+            return
+        if not ypix:
+            return
+        chrome = win.winfo_height() - box.winfo_height()  # everything around the text box (titles, buttons)
+        pad = 2 * (int(box.cget("pady")) + int(box.cget("borderwidth")) + int(box.cget("highlightthickness"))) + 8
+        want = max(S(min_height), chrome + ypix + pad)
+        win.geometry(f"{win.winfo_width()}x{min(want, win.winfo_screenheight() - S(90))}")
+    win.after(30, fit)
+
+
 def show_results_window(parent_root, title: str, sections: list, footer: list = None, intro: str = ""):
     """
     A scrollable, colored results window.
@@ -371,7 +481,7 @@ def show_results_window(parent_root, title: str, sections: list, footer: list = 
         on_saved()
     win = tk.Toplevel(parent_root)
     win.title(title)
-    win.geometry("940x760")
+    win.geometry(geo(940, 760))
     win.minsize(600, 400)
     win.transient(parent_root)
     win.configure(bg="white")
@@ -379,7 +489,7 @@ def show_results_window(parent_root, title: str, sections: list, footer: list = 
     frame = tk.Frame(win, bg="white")
     frame.pack(fill="both", expand=True, padx=10, pady=(10, 0))
     box = tk.Text(frame, wrap="word", bg="white", relief="flat", padx=12, pady=8, cursor="arrow",
-                  font=("Segoe UI", 10), spacing1=2, spacing3=2)
+                  font=("Segoe UI", 10), spacing1=2, spacing3=2, height=10)  # the window sets the real height
     bar = tk.Scrollbar(frame, command=box.yview)
     box.configure(yscrollcommand=bar.set)
     bar.pack(side="right", fill="y")
@@ -431,6 +541,7 @@ def show_results_window(parent_root, title: str, sections: list, footer: list = 
               font=("Segoe UI", 10, "bold")).pack(side="right")
     win.bind("<Return>", lambda e: win.destroy())
     win.bind("<Escape>", lambda e: win.destroy())
+    fit_window_to_text(win, box)  # as tall as the content (no empty space), at most the screen
     win.grab_set()
     win.focus_set()
     parent_root.wait_window(win)
@@ -470,6 +581,27 @@ def result_items(text: str) -> list:
 def items_state(items: list) -> str:
     kinds = {k for k, _ in items}
     return "fail" if "problem" in kinds else "warn" if "warn" in kinds else "ok"
+
+
+MINOR = "🟡 "  # starts a warning that is worth a look but not alarming (shown in yellow, not red)
+
+
+def minor_date_gap(a, b) -> bool:
+    """Dates this close (config DT_MINOR_DATE_GAP_DAYS, 2) are the same drive spread over days: a yellow note."""
+    try:
+        return abs((pd.Timestamp(a).normalize() - pd.Timestamp(b).normalize()).days) <= \
+            getattr(config, "DT_MINOR_DATE_GAP_DAYS", 2)
+    except (TypeError, ValueError):
+        return False
+
+
+def warning_item(w: str) -> tuple:
+    """A warning text -> its results-window line: 🚩 red flag = problem, 🟡 minor = yellow, else red warning."""
+    if w.startswith(RED_FLAG):
+        return ("problem", w)
+    if w.startswith(MINOR):
+        return ("caution", w[len(MINOR):])
+    return ("warn", w)
 
 
 # ==========================================
@@ -988,6 +1120,9 @@ def dt_date_notices(dt_path: str) -> list:
     if len(days) < 2:
         return []
     detail = "; ".join(f"'{sh}': {', '.join(_d(d) for d in ds)}" for sh, ds in per_sheet.items() if ds)
+    if minor_date_gap(days[0], days[-1]):  # e.g. a drive over two days: just a note
+        return [f"{MINOR}[{os.path.basename(dt_path)}] the drive test is spread over {len(days)} days "
+                f"({(days[-1] - days[0]).days} day(s) apart) - {detail}"]
     return [f"[{os.path.basename(dt_path)}] {len(days)} different dates in this Drive Test file - {detail}. "
             f"Is a sheet from another drive? Please check"]
 
@@ -1052,12 +1187,19 @@ def find_dt_sheet(xls, key: str, selected, col_key: str, drive_day, file_label: 
         if sheet != selected:
             why = (f"its dates ({_d(other_day[0][1])}) are not the drive test day ({_d(drive_day)})"
                    if other_day and other_day[0][0] == selected else f"it has no '{aliases[0]}' column")
-            warnings_list.append(f"[{file_label}] {key}: used sheet '{sheet}' instead of '{selected}' - {why}")
+            minor = other_day and other_day[0][0] == selected and minor_date_gap(other_day[0][1], drive_day)
+            warnings_list.append(f"{MINOR if minor else ''}[{file_label}] {key}: used sheet '{sheet}' instead of "
+                                 f"'{selected}' - {why}")
         return sheet
     if other_day:
         sheet, day = other_day[0]
-        warnings_list.append(f"[{file_label}] {key}: sheet '{sheet}' is from {_d(day)}, not the drive test day "
-                             f"({_d(drive_day)}) - please check")
+        if minor_date_gap(day, drive_day):  # the drive went on the next day: a note, not an alarm
+            warnings_list.append(f"{MINOR}[{file_label}] {key}: sheet '{sheet}' is from {_d(day)}, "
+                                 f"{abs((day.normalize() - drive_day.normalize()).days)} day(s) "
+                                 f"{'after' if day > drive_day else 'before'} the drive test day ({_d(drive_day)})")
+        else:
+            warnings_list.append(f"[{file_label}] {key}: sheet '{sheet}' is from {_d(day)}, not the drive test day "
+                                 f"({_d(drive_day)}) - please check")
         return sheet
     return selected if selected in xls.sheet_names else xls.sheet_names[0]  # resolve_columns asks the user
 
@@ -2295,11 +2437,15 @@ def find_dt_file_near(weekly_path: str):
         and not f.startswith("~$")  # Excel lock/temp files
         and os.path.normcase(os.path.join(folder, f)) != weekly_abs
     ]
-    best_path, best_score = None, 0.0
+    # Every file that looks like a Drive Test report: the one with the LATEST drive day is used
+    # (same day: the better layout match, then the newest file)
+    found = []
     for c in candidates:
         score = score_dt_candidate(c)
-        if score > best_score:
-            best_path, best_score = c, score
+        if score > 0:
+            day = excel_details(c)["date"]
+            found.append((day if day is not None else pd.Timestamp.min, score, os.path.getmtime(c), c))
+    best_path = max(found)[3] if found else None
     return best_path, len(candidates)
 
 
@@ -3547,8 +3693,8 @@ def apply_golive(doc, idx: int) -> tuple:
 def describe_golive(info: dict) -> str:
     d = lambda x: f"{x.day}/{x.month}/{x.year}"
     named = " (file name says انشاء too)" if info.get("named") else ""
-    return (f"First-year job{named}: no year in the report, went live on {d(info['date'])} → "
-            f"السنة {config.PREVIOUS_REPORT['ordinals'][info['idx']]} = {d(info['start'])} → {d(info['end'])}")
+    return (f"First-year job{named}: no year in the report, went live on {d(info['date'])} - the year runs "
+            f"{d(info['start'])} → {d(info['end'])}  (السنة {config.PREVIOUS_REPORT['ordinals'][info['idx']]})")
 
 
 def dt_source(dt_path) -> tuple:
@@ -4886,8 +5032,9 @@ def plan_job_years(folder: str) -> dict:
     """
     Works out which report years can be made from the files in a job folder:
     - last year's reports (KPI 'مؤشرات الجودة' + final 'نهائي') give the starting year (name, else text)
-    - Drive Test files (sorted by drive-test day) and Weekly files (sorted by last week) are paired in order:
-      oldest pair -> next year, the following pair -> the year after ...
+    - every Weekly file (sorted by last week) is one report year, oldest -> next year, ...; each year uses its
+      LATEST Drive Test (the last year: the latest in the folder; earlier ones: the latest before the next
+      year's Weekly data starts)
     Returns {folder, kpi, final, kmz, base_idx, years: [{idx, dt, weekly, dt_date, wk_start, wk_end}],
              warnings: [...], error: str or None}.
     """
@@ -4944,17 +5091,42 @@ def plan_job_years(folder: str) -> dict:
     dts.sort(key=lambda d: d["date"])
     weeklies.sort(key=lambda d: d["date"])
 
-    n = min(len(dts), len(weeklies))
-    for extra in dts[n:] + weeklies[n:]:
-        kind = "Drive Test" if extra["kind"] == "dt" else "Weekly"
-        other = "Weekly" if extra["kind"] == "dt" else "Drive Test"
-        warn(f"{kind} file {os.path.basename(extra['path'])} has no matching {other} file - not used.")
-    for i in range(n):
+    # Each Weekly file is one report year (one Weekly file -> it is the year's). Each year uses its LATEST drive
+    # test: the last year the latest one in the folder; going back, each year the latest one before the drive
+    # test of the year after it (one inside its own Weekly window preferred - drive tests are often done late).
+    # Fewer drive days than Weekly files: paired in order, oldest with oldest. Unused drive tests: you are told.
+    def newest(cands):
+        return max(cands, key=lambda d: (d["date"], os.path.getmtime(d["path"])))
+    picked = {}
+    if dts and len({d["date"] for d in dts}) >= len(weeklies):
+        later = None
+        for i in range(len(weeklies) - 1, -1, -1):
+            cands = [d for d in dts if later is None or d["date"] < later["date"]]
+            nxt = weeklies[i + 1]["start"] if i + 1 < len(weeklies) else None
+            inside = [d for d in cands if nxt is None or d["date"] < nxt]
+            if not cands:
+                picked = {}
+                break
+            later = picked[i] = newest(inside or cands)
+    if picked:
+        pairs = [(picked[i], wk) for i, wk in enumerate(weeklies)]
+    else:
+        n = min(len(dts), len(weeklies))
+        pairs = list(zip(dts[:n], weeklies[:n]))
+        for wk in weeklies[n:]:
+            warn(f"Weekly file {os.path.basename(wk['path'])} has no matching Drive Test file - not used.")
+    used = {dt["path"] for dt, _ in pairs}
+    for d in dts:
+        if d["path"] not in used:
+            newer = next((dt for dt, _ in pairs if dt["date"] >= d["date"]), None)
+            warn(f"Drive Test file {os.path.basename(d['path'])} ({_d(d['date'])}) is not used - "
+                 + (f"the latest one is used: {os.path.basename(newer['path'])} ({_d(newer['date'])})."
+                    if newer else "no Weekly file for its year."))
+    for i, (dt, wk) in enumerate(pairs):
         idx = base + 1 + i
         if idx >= len(ordinals):
             warn(f"Year after {ordinals[-1]} is not supported - stopped at {ordinals[-1]}.")
             break
-        dt, wk = dts[i], weeklies[i]
         if wk["start"] is not None and dt["date"] < wk["start"]:
             warn(f"{ordinals[idx]}: Drive Test {_d(dt['date'])} is before its Weekly data starts "
                  f"({_d(wk['start'])}) - please check.")
@@ -5118,7 +5290,7 @@ class CustomMapWindow:
         self.parent = parent
         self.win = tk.Toplevel(parent)
         self.win.title("Custom Google Earth Map")
-        self.win.geometry(f"880x{min(940, self.win.winfo_screenheight() - 90)}")
+        self.win.geometry(f"{S(880)}x{min(S(940), self.win.winfo_screenheight() - 90)}")
         self.win.minsize(760, 600)
         self.win.transient(parent)
         self.df, self.records, self.dropped = None, [], 0
@@ -5148,7 +5320,7 @@ class CustomMapWindow:
     def _build(self):
         f = self.FONT
         # Buttons + status stay at the bottom; the sections scroll when the screen is short
-        self.status = tk.Label(self.win, text="", font=f, justify="left", anchor="w", wraplength=820)
+        self.status = tk.Label(self.win, text="", font=f, justify="left", anchor="w", wraplength=S(820))
         self.status.pack(side="bottom", fill="x", padx=12, pady=(2, 8))
         btns = tk.Frame(self.win)
         btns.pack(side="bottom", fill="x", padx=10, pady=(4, 2))
@@ -5229,7 +5401,7 @@ class CustomMapWindow:
         self.counts_lbl.pack(side="left", padx=10)
         tk.Label(self.ranges_box, text="Empty box = no limit. A value goes to the FIRST range it fits (top to bottom). "
                                        "Points outside every range / without a value keep the plain icon.",
-                 fg="#777777", font=("Segoe UI", 8), wraplength=780, justify="left").pack(anchor="w", pady=(4, 0))
+                 fg="#777777", font=("Segoe UI", 8), wraplength=S(780), justify="left").pack(anchor="w", pady=(4, 0))
 
         area = tk.LabelFrame(w, text="4. Area - inside / outside", font=("Segoe UI", 10, "bold"), padx=8, pady=4)
         area.pack(fill="x", padx=10, pady=4)
@@ -5741,8 +5913,11 @@ class TelecomReportGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Telecom Performance Report Generator")
-        self.root.geometry("870x840")
-        self.root.minsize(700, 400)
+        # Wide and not too tall: fits a laptop screen (content scrolls)
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        w, h = min(S(1240), sw - 60), min(S(760), sh - 120)
+        self.root.geometry(f"{w}x{h}+{max((sw - w) // 2, 0)}+{max((sh - h) // 3, 0)}")
+        self.root.minsize(760, 420)
         self.root.resizable(True, True)
 
         # Scrollable body: all content lives in `body`; the scrollbar only shows when content is taller than the window
@@ -5786,7 +5961,7 @@ class TelecomReportGUI:
         self.dl_label = tk.Label(
             dl_frame, text=f"Pick an email from {mail_folders_text()}; its attachments "
                            f"are saved to a new folder in {jobs_month_folder()} named after the subject, then loaded below.",
-            fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=800
+            fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=S(1100)
         )
         self.dl_label.pack(anchor="w", pady=(4, 0))
         # The download result: section titles bigger and bold, thin lines between sections, colored marks
@@ -5817,42 +5992,45 @@ class TelecomReportGUI:
         file_frame = tk.LabelFrame(body, text="Step 1: Select Input & Template Files", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
         file_frame.pack(fill="x", padx=14, pady=(10, 4))
 
+        file_frame.columnconfigure(1, weight=1)  # the file fields stretch with the window
         tk.Label(file_frame, text="Weekly OSS Report (.xlsx):", font=("Segoe UI", 9, "bold")).grid(row=0, column=0, sticky="w", **pad)
-        tk.Entry(file_frame, textvariable=self.weekly_var, width=54).grid(row=0, column=1, **pad)
+        tk.Entry(file_frame, textvariable=self.weekly_var, width=54).grid(row=0, column=1, sticky="ew", **pad)
         tk.Button(file_frame, text="Browse...", command=self.browse_weekly).grid(row=0, column=2, **pad)
 
         tk.Label(file_frame, text="Drive Test Report (.xlsx):", font=("Segoe UI", 9, "bold")).grid(row=1, column=0, sticky="w", **pad)
-        tk.Entry(file_frame, textvariable=self.dt_var, width=54).grid(row=1, column=1, **pad)
+        tk.Entry(file_frame, textvariable=self.dt_var, width=54).grid(row=1, column=1, sticky="ew", **pad)
         tk.Button(file_frame, text="Browse...", command=self.browse_dt).grid(row=1, column=2, **pad)
-        self.dt_autofill_label = tk.Label(file_frame, text="", fg="green", font=("Segoe UI", 9, "bold"))
+        self.dt_autofill_label = tk.Label(file_frame, text="", fg="green", font=("Segoe UI", 9, "bold"), width=14,
+                                          anchor="w")
         self.dt_autofill_label.grid(row=1, column=3, sticky="w")
 
         tk.Label(file_frame, text="Word Template (.docx):", font=("Segoe UI", 9, "bold")).grid(row=2, column=0, sticky="w", **pad)
-        tk.Entry(file_frame, textvariable=self.word_var, width=54).grid(row=2, column=1, **pad)
+        tk.Entry(file_frame, textvariable=self.word_var, width=54).grid(row=2, column=1, sticky="ew", **pad)
         tk.Button(file_frame, text="Browse...", command=self.browse_word).grid(row=2, column=2, **pad)
 
         # Previous-year report notice (filled after the Weekly file is selected)
         self.prev_report = None  # dict(path, output_path, note) when last year's report is found
-        self.prev_report_label = tk.Label(
-            file_frame, text="", font=("Segoe UI", 9, "bold"), justify="left", anchor="w", wraplength=800
-        )
-        self.prev_report_label.grid(row=3, column=0, columnspan=4, sticky="w", padx=8, pady=(2, 4))
+        self.prev_report_label = RichNotice(file_frame, wraplength=S(1050))
+        self.prev_report_label.grid(row=3, column=0, columnspan=4, sticky="w", padx=8, pady=(2, 6))
 
         # Final committee report (تقرير نهائى) notice + generate-only button
         self.final_report = None  # dict(path, output_path, note) when last year's final report is found
         final_row = tk.Frame(file_frame)
         final_row.grid(row=4, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
-        self.final_report_label = tk.Label(final_row, text="", font=("Segoe UI", 9, "bold"),
-                                           justify="left", anchor="w", wraplength=640)
+        self.final_report_label = RichNotice(final_row, wraplength=S(900))
         self.final_report_label.pack(side="left")
         self.final_only_btn = tk.Button(final_row, text="Generate نهائى only", command=self.generate_final_only,
                                         padx=6, pady=1, state="disabled")
         self.final_only_btn.pack(side="left", padx=(10, 0))
 
+        # THE year the reports are made for - the most important line of Step 1 (filled with the notices)
+        self.year_banner = tk.Label(file_frame, text="", font=("Segoe UI", 15, "bold"), fg="white", bg="#0F5C7E",
+                                    anchor="w", justify="left", padx=14, pady=6)
+
         # Year ordinal: automatic (next year) or chosen manually - used for both reports' names and texts
         self.AUTO_ORDINAL = "Auto (next year)"
         year_row = tk.Frame(file_frame)
-        year_row.grid(row=5, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
+        year_row.grid(row=6, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
         tk.Label(year_row, text="Output year (ordinal):", font=("Segoe UI", 9, "bold")).pack(side="left")
         self.ordinal_var = tk.StringVar(value=self.AUTO_ORDINAL)
         ordinal_combo = ttk.Combobox(year_row, textvariable=self.ordinal_var, state="readonly", width=18,
@@ -5865,7 +6043,7 @@ class TelecomReportGUI:
         # Report type: 2G-3G or 2G-4G (own Weekly / DT settings + Word template) - automatic from the KPI report
         self.AUTO_TEMPLATE = "Auto (from the KPI report)"
         type_row = tk.Frame(file_frame)
-        type_row.grid(row=6, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
+        type_row.grid(row=7, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
         tk.Label(type_row, text="Report type (template):", font=("Segoe UI", 9, "bold")).pack(side="left")
         self.template_var = tk.StringVar(value=self.AUTO_TEMPLATE)
         template_combo = ttk.Combobox(type_row, textvariable=self.template_var, state="readonly", width=24,
@@ -5873,12 +6051,12 @@ class TelecomReportGUI:
         template_combo.pack(side="left", padx=8)
         template_combo.bind("<<ComboboxSelected>>", lambda e: self.update_template())
         self.template_label = tk.Label(type_row, text=f"{active_template()} (default)", fg="#555555",
-                                       font=("Segoe UI", 8), justify="left", anchor="w", wraplength=520)
+                                       font=("Segoe UI", 8), justify="left", anchor="w", wraplength=S(520))
         self.template_label.pack(side="left")
 
         # No drive test (security reasons): the report is made from the Weekly data only (…_no_kpi.docx templates)
         no_dt_row = tk.Frame(file_frame)
-        no_dt_row.grid(row=7, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
+        no_dt_row.grid(row=8, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 4))
         self.no_dt_var = tk.BooleanVar(value=False)
         tk.Checkbutton(no_dt_row, text="No Drive Test (Weekly data only)", variable=self.no_dt_var,
                        font=("Segoe UI", 9, "bold"), command=self.toggle_no_dt).pack(side="left")
@@ -5891,8 +6069,10 @@ class TelecomReportGUI:
 
         self.weekly_chart_label = tk.Label(sheet_frame, text="", font=("Segoe UI", 9, "bold"), fg="#0F5C7E")
         self.weekly_chart_label.grid(row=0, column=0, sticky="w", **pad)
-        self.weekly_combo = ttk.Combobox(sheet_frame, textvariable=self.weekly_sheet_var, width=44, state="readonly")
-        self.weekly_combo.grid(row=0, column=1, sticky="w", **pad)
+        self.weekly_combo = ttk.Combobox(sheet_frame, textvariable=self.weekly_sheet_var, width=36, state="readonly")
+        self.weekly_combo.grid(row=0, column=1, sticky="ew", **pad)
+        for c in (1, 3):  # two columns of sheet selectors, both stretch
+            sheet_frame.columnconfigure(c, weight=1)
         self.sheet_frame = sheet_frame
         self._dt_row_widgets = []
         self._build_dt_rows()
@@ -5933,7 +6113,7 @@ class TelecomReportGUI:
         ).pack(side="left", padx=(8, 0))
         self.ge_label = tk.Label(
             ge_frame, text="Load a Drive Test file first, then press ①. Check the map in Google Earth, then press ②.",
-            fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=800
+            fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=S(800)
         )
         self.ge_label.pack(anchor="w", pady=(4, 0))
 
@@ -5947,7 +6127,7 @@ class TelecomReportGUI:
         self.mail_label = tk.Label(
             mail_frame, text=f"Searches {mail_folders_text()} for the latest email whose subject "
                              "matches this job folder's name. You review the reply and press Send yourself.",
-            fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=800
+            fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=S(800)
         )
         self.mail_label.pack(anchor="w", pady=(4, 0))
 
@@ -6229,13 +6409,13 @@ class TelecomReportGUI:
         win.transient(self.root)
         win.grab_set()
         n = len(plan["years"])
-        win.geometry("900x660")
+        win.geometry(geo(900, 700))
         tk.Label(win, text=f"{n} report year(s) can be made", justify="left", fg="#0F5C7E",
                  font=("Segoe UI", 14, "bold"), anchor="w").pack(fill="x", padx=12, pady=(10, 0))
         tk.Label(win, text=f"from the files in:  {folder}", justify="left", fg="#555555",
                  font=("Segoe UI", 9), anchor="w").pack(fill="x", padx=12, pady=(0, 6))
         box = tk.Text(win, font=("Segoe UI", 10), bg="#FBFCFD", wrap="word", relief="flat", padx=10, pady=6,
-                      height=16)
+                      height=8)  # the window sets the real height (fit to the content)
         for tag, opts in {
             "head": dict(font=("Segoe UI", 11, "bold"), foreground="#0F5C7E", spacing1=2, spacing3=2),
             "year": dict(font=("Segoe UI", 13, "bold"), foreground="#0F7B3F", spacing1=4, spacing3=4),
@@ -6292,6 +6472,9 @@ class TelecomReportGUI:
         tk.Button(btns, text="Cancel", command=win.destroy, padx=10).pack(side="right")
         tk.Button(btns, text=f"Generate {n} year(s)", command=go, padx=10, bg="#0F5C7E",
                   fg="white").pack(side="right", padx=8)
+        # Height to fit the content (no empty space at the bottom), at most the screen's height - measured once
+        # the window is shown at its real width (the text wraps differently before)
+        fit_window_to_text(win, box)
 
     def run_multi_year(self, plan: dict):
         ordinals = config.PREVIOUS_REPORT["ordinals"]
@@ -6300,9 +6483,14 @@ class TelecomReportGUI:
             messagebox.showwarning("No Word Template", "Please select the Word template (Step 1) first.")
             return
 
+        prog = {"w": None, "lo": 0.0, "hi": 1.0}
+
         def progress(text):
             self.status_label.config(text=text, fg="#0F5C7E")
             self.root.update_idletasks()
+            if prog["w"]:  # each step moves the bar a little inside the current year's share
+                w = prog["w"]
+                w.step(text, min(prog["hi"] - 0.01, w.value + (prog["hi"] - prog["lo"]) * 0.08))
 
         template = self._template_choice()
         set_template(template or pick_template(plan["kpi"], plan["years"][0]["dt"] if plan["years"] else None)[0])
@@ -6318,8 +6506,12 @@ class TelecomReportGUI:
 
         kpi, final, kmz = plan["kpi"], plan["final"], plan["kmz"]
         results, sections, failed = [], [], False
-        for y in plan["years"]:
+        n_years = len(plan["years"])
+        prog["w"] = ProgressWindow(self.root, f"Generating {n_years} report year(s)")
+        for i_year, y in enumerate(plan["years"]):
             label = f"السنة {ordinals[y['idx']]}"
+            prog["lo"], prog["hi"] = i_year / n_years, (i_year + 1) / n_years
+            prog["w"].step(f"{label}: starting ({i_year + 1} of {n_years})", prog["lo"])
             try:
                 r = generate_year(plan["folder"], y, kpi, final, kmz, word_path, self.root, progress,
                                   deliveries=deliveries, template=template)
@@ -6340,7 +6532,7 @@ class TelecomReportGUI:
             if r["period_warnings"]:
                 items.append(("warn", "The final report period does not match the Weekly data "
                                       "(see the Period Mismatch window)"))
-            items += [("problem" if w.startswith(RED_FLAG) else "warn", w) for w in dict.fromkeys(r["warnings"])]
+            items += [warning_item(w) for w in dict.fromkeys(r["warnings"])]
             items += [("note", n) for n in r["notes"]]
             if r["problems"]:
                 items.append(("problem", "Stopped: the next year would be built on this one."))
@@ -6354,6 +6546,9 @@ class TelecomReportGUI:
                 break
             kpi, final, kmz = r["kpi"] or kpi, r["final"] or final, r["kmz"] or kmz
 
+        prog["w"].step("Done", 1.0)
+        prog["w"].close()
+        prog["w"] = None
         footer = [("mail", n) for n in delivery_notes]
         self.capture_queue = [{"idx": r["idx"], "kmz": r["kmz"], "png": r["png"]} for r in results
                               if r["kmz"] and not r["problems"]]
@@ -6394,7 +6589,7 @@ class TelecomReportGUI:
 
         win = tk.Toplevel(self.root)
         win.title("Download Job from Outlook")
-        win.geometry("1040x540")
+        win.geometry(geo(1040, 540))
         win.transient(self.root)
         win.grab_set()
         tk.Label(win, text=f"Searched Outlook folders:  {'   +   '.join(labels)}        "
@@ -6408,7 +6603,7 @@ class TelecomReportGUI:
                                           ("emails", "Emails", 55, "center"), ("files", "Files", 45, "center"),
                                           ("folder", "Job folder", 200, "w")):
             tree.heading(col, text=title)
-            tree.column(col, width=width, anchor=anchor, stretch=(col == "subject"))
+            tree.column(col, width=S(width), anchor=anchor, stretch=(col == "subject"))
         for i, job in enumerate(jobs):
             status = (f"Exists: {os.path.basename(os.path.dirname(job['existing']))}\\… (add missing)"
                       if job["existing"] else "New")
@@ -6593,7 +6788,7 @@ class TelecomReportGUI:
         rows, _, _ = load_uso()
         win = tk.Toplevel(self.root)
         win.title("Which USO Project?")
-        win.geometry("900x460")
+        win.geometry(geo(900, 460))
         win.transient(self.root)
         win.grab_set()
         intro = ("The same area name is in more than one project - choose the right one:"
@@ -6609,7 +6804,7 @@ class TelecomReportGUI:
         for col, title, width in (("score", "Match", 55), ("project", "المشروع", 130), ("governorate", "المحافظة", 110),
                                   ("village", "القرية", 300), ("sheet", "Sheet", 150), ("codes", "Site codes", 140)):
             tree.heading(col, text=title)
-            tree.column(col, width=width, anchor="center" if col == "score" else "e", stretch=(col == "village"))
+            tree.column(col, width=S(width), anchor="center" if col == "score" else "e", stretch=(col == "village"))
         shown = []
 
         def fill(cands):
@@ -6711,7 +6906,8 @@ class TelecomReportGUI:
             else:
                 attachments = [p for p in files.values() if p]
             domains = config.OUTLOOK.get("allowed_reply_domains") or ["tra.gov.eg"]  # never send outside
-            opened = outlook_mail.open_reply_all(mail["item"], attachments, body_text, allowed_domains=domains)
+            opened = outlook_mail.open_reply_all(mail["item"], attachments, body_text, allowed_domains=domains,
+                                                 to_only=config.OUTLOOK.get("reply_to_only") or None)
             domain_txt = " / ".join("@" + d.lstrip("@") for d in domains)
 
             lines = [f"✓ Reply-All opened for: \"{mail['subject'].strip()}\"",
@@ -6722,6 +6918,8 @@ class TelecomReportGUI:
             lines.append(f"   Attached {len(attachments)} file(s):")
             lines += [f"      • {os.path.basename(p)}" for p in attachments]
             warn = ([match_note] if match_note else []) + notes + ([f"Missing: {', '.join(missing)}"] if missing else [])
+            warn += [n for n in opened.get("notes", []) if "not added" in n]
+            lines[2:2] = [f"   ℹ {n}" for n in opened.get("notes", []) if "not added" not in n]
             if opened["removed"]:
                 warn.append(f"Removed {len(opened['removed'])} recipient(s) outside {domain_txt}: "
                             + ", ".join(opened["removed"]))
@@ -6806,13 +7004,14 @@ class TelecomReportGUI:
         self.weekly_chart_label.config(text=f"Weekly OSS ({len(config.WEEKLY_CONFIG['charts'])} Charts):")
         old = {k: v.get() for k, v in self.dt_sheet_vars.items()}
         self.dt_sheet_vars, self.dt_combos = {}, {}
-        for idx, (key, default_name) in enumerate(cfg["sheets"].items(), start=1):
+        for i, (key, default_name) in enumerate(cfg["sheets"].items()):
+            row, col = 1 + i // 2, (i % 2) * 2  # two per row: uses the window's width
             self.dt_sheet_vars[key] = tk.StringVar(value=old.get(key, default_name))
             lbl = tk.Label(self.sheet_frame, text=cfg.get("sheet_labels", {}).get(key, f"DT - {key}:"),
                            font=("Segoe UI", 9))
-            lbl.grid(row=idx, column=0, sticky="w", **pad)
-            cb = ttk.Combobox(self.sheet_frame, textvariable=self.dt_sheet_vars[key], width=44, state="readonly")
-            cb.grid(row=idx, column=1, sticky="w", **pad)
+            lbl.grid(row=row, column=col, sticky="w", padx=(8 if col == 0 else 24, 8), pady=4)
+            cb = ttk.Combobox(self.sheet_frame, textvariable=self.dt_sheet_vars[key], width=36, state="readonly")
+            cb.grid(row=row, column=col + 1, sticky="ew", **pad)
             self.dt_combos[key] = cb
             self._dt_row_widgets += [lbl, cb]
 
@@ -6949,6 +7148,7 @@ class TelecomReportGUI:
             best, valid, reason = None, [], str(e)
         if not best:
             self.final_report_label.config(fg="#B25900", text=f"⚠ Final report (نهائى) NOT found ({reason}).")
+            self._update_year_banner()
             return
         output_path, note = next_report_path(best, self._target_idx())
         self.final_report = {"path": best, "output_path": output_path, "note": note}
@@ -6961,12 +7161,13 @@ class TelecomReportGUI:
             hit = find_ordinal(os.path.basename(output_path))
             if hit:
                 s, e = golive_period(golive, hit[1])
-                msg += (f"\n     🆕 First-year job: went live on {_d(golive)} → السنة "
-                        f"{config.PREVIOUS_REPORT['ordinals'][hit[1]]} = {_d(s)} → {_d(e)}")
+                msg += (f"\n     🆕 First-year job: went live on {_d(golive)} - the year runs {_d(s)} → {_d(e)}"
+                        f"  (السنة {config.PREVIOUS_REPORT['ordinals'][hit[1]]})")
         if note:
             msg += f"\n     ⚠ {note}"
         self.final_report_label.config(fg="#B25900" if note else "green", text=msg)
         self.final_only_btn.config(state="normal")
+        self._update_year_banner()
 
     def _show_period_warnings(self, items: list) -> bool:
         """
@@ -6992,11 +7193,11 @@ class TelecomReportGUI:
         top.pack(fill="both", expand=True)
         tk.Label(top, text="⚠", fg="#C62828", font=("Segoe UI", 26)).grid(row=0, column=0, rowspan=3, sticky="n",
                                                                           padx=(0, 12))
-        tk.Label(top, justify="left", anchor="w", font=("Segoe UI", 10, "bold"), wraplength=560,
+        tk.Label(top, justify="left", anchor="w", font=("Segoe UI", 10, "bold"), wraplength=S(560),
                  text=f"The final report (نهائي) period does not match the Weekly OSS data "
                       f"({gap}+ days apart):").grid(row=0, column=1, sticky="w")
         blocks = "\n\n".join(f"{it[0]}\n{it[1]}" for it in items)
-        tk.Label(top, justify="left", anchor="w", font=("Segoe UI", 10), wraplength=560,
+        tk.Label(top, justify="left", anchor="w", font=("Segoe UI", 10), wraplength=S(560),
                  text=ltr_text(blocks)).grid(row=1, column=1, sticky="w", pady=8)
         dates = sorted({(_d(pd.Timestamp(s).date()), _d(pd.Timestamp(e).date())) for _, s, e in fixes.values()})
         hint = ("The reports were still generated. Check the Weekly file (missing weeks?), or press the blue button "
@@ -7004,7 +7205,7 @@ class TelecomReportGUI:
                 f"instead." if fixes else
                 "The reports were still generated. Check the Weekly file (missing weeks?) or the period written in "
                 "the final report.")
-        tk.Label(top, justify="left", anchor="w", font=("Segoe UI", 9), fg="#555555", wraplength=560,
+        tk.Label(top, justify="left", anchor="w", font=("Segoe UI", 9), fg="#555555", wraplength=S(560),
                  text=hint).grid(row=2, column=1, sticky="w")
 
         btns = tk.Frame(win, padx=16, pady=10)
@@ -7136,6 +7337,31 @@ class TelecomReportGUI:
                  "✓  Final report generated")
         show_results_window(self.root, "Final Report (نهائى)", sections, intro=intro)
 
+    def _update_year_banner(self):
+        """The big 'report year' line under the notices: from the output names (both reports must agree)."""
+        ordinals = config.PREVIOUS_REPORT["ordinals"]
+        years = {}
+        for label, rep in (("KPI report", self.prev_report), ("final report", self.final_report)):
+            hit = find_ordinal(os.path.basename(rep["output_path"])) if rep else None
+            if hit:
+                years[label] = hit[1]
+        if not years:
+            self.year_banner.grid_forget()
+            return
+        if len(set(years.values())) > 1:
+            text = "⛔  The two reports are for DIFFERENT years:  " + "   |   ".join(
+                f"{k}: السنة {ordinals[v]}" for k, v in years.items())
+            self.year_banner.config(text=ltr_text(text), bg="#C62828")
+        else:
+            idx = next(iter(years.values()))
+            period = ""
+            golive = golive_info(self.final_report["path"]) if self.final_report else None
+            if golive:
+                s, e = golive_period(golive, idx)
+                period = f"      ({_d(s)} → {_d(e)})"
+            self.year_banner.config(text=ltr_text(f"📅  Report year:   السنة {ordinals[idx]}{period}"), bg="#0F5C7E")
+        self.year_banner.grid(row=5, column=0, columnspan=4, sticky="w", padx=8, pady=(4, 10))
+
     def try_find_previous_report(self, weekly_path: str):
         """Searches the Weekly file's folder for last year's 'مؤشرات الجودة' report containing the anchor phrase."""
         self.prev_report = None
@@ -7157,6 +7383,7 @@ class TelecomReportGUI:
                 fg="#B25900",
                 text=f"⚠ Previous report NOT found ({reason}). Output will be a new file from the template."
             )
+            self._update_year_banner()
             return
 
         output_path, note = next_report_path(best, self._target_idx())
@@ -7187,6 +7414,7 @@ class TelecomReportGUI:
             msg += "\n     (No year ordinal found inside the report text)"
         needs_check = note or any(not h["new"] for h in text_hits)
         self.prev_report_label.config(fg="#B25900" if needs_check else "green", text=msg)
+        self._update_year_banner()
         self.update_template(reload=False)
 
     def try_autofill_dt(self, weekly_path: str):
@@ -7227,7 +7455,7 @@ class TelecomReportGUI:
         win = self.metrics_win
         if win is None or not win.winfo_exists():
             win = self.metrics_win = tk.Toplevel(self.root)
-            win.geometry("1000x680")
+            win.geometry(geo(1000, 680))
             win.configure(bg="white")
             frame = tk.Frame(win, bg="white")
             frame.pack(fill="both", expand=True, padx=12, pady=(12, 4))
@@ -7250,6 +7478,7 @@ class TelecomReportGUI:
                 "rule": dict(foreground="#777777", font=("Segoe UI", 10)),
                 "value": dict(font=("Consolas", 11), foreground="#222222", lmargin1=8, lmargin2=8),
                 "warn": dict(foreground="#B25900", lmargin1=8, lmargin2=30),
+                "caution": dict(foreground="#7A5C00", background="#FFF6CC", lmargin1=8, lmargin2=30),
             }.items():
                 text.tag_configure(tag, **opts)
             win.text = text
@@ -7288,7 +7517,9 @@ class TelecomReportGUI:
         if data["warnings"]:
             text.insert(tk.END, f"⚠  Guessed sheets / columns - please check ({len(data['warnings'])})\n", "head")
             for w in data["warnings"]:
-                text.insert(tk.END, f"⚠  {ltr_text(strip_file(w))}\n", "warn")
+                minor = w.startswith(MINOR)
+                text.insert(tk.END, f"{'ℹ' if minor else '⚠'}  {ltr_text(strip_file(w[len(MINOR):] if minor else w))}\n",
+                            "caution" if minor else "warn")
         text.insert(tk.END, "\n" + (f"✗  {n_bad} thing(s) above the thresholds" if n_bad
                                     else "✓  Every value is within the thresholds") + "\n",
                     "bad" if n_bad else "ok")
@@ -7477,7 +7708,7 @@ class TelecomReportGUI:
             kpi_items += result_items(describe_ordinal_check(problems, notes))
             if unique_warnings and warn_on_fallback:
                 kpi_items.append(("label", f"Guessed sheets / columns - please check ({len(unique_warnings)}):"))
-                kpi_items += [("warn", w) for w in unique_warnings]
+                kpi_items += [warning_item(w) for w in unique_warnings]
             title = "KPI report" + ("  (Weekly data only - no drive test)" if no_dt else "")
             sections = [{"title": title, "state": items_state(kpi_items), "items": kpi_items}]
             if final_note.strip():
@@ -7526,6 +7757,8 @@ class TelecomReportGUI:
 
 
 if __name__ == "__main__":
+    enable_dpi_awareness()  # sharp text at 125% / 150% display scaling (must come before tk.Tk())
     root = tk.Tk()
+    ttk.Style(root).configure("Treeview", rowheight=S(22))  # list rows tall enough for the sharper text
     app = TelecomReportGUI(root)
     root.mainloop()
