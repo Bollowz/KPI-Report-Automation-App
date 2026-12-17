@@ -342,3 +342,64 @@ def files_state(job: Job) -> tuple:
             (job.template_note and job.template_note[0] == "warn"):
         return "check", "Something to check"
     return "done", "Weekly · DT · template"
+
+
+# ---------- Sheets step (tkinter Step 2: Target Excel Sheets) ----------
+def sheet_known(section: str, key: str, name: str) -> bool:
+    """True if the sheet name is a known one (config.py or confirmed before); else it is a guess, and the review
+    window asks about it at Generate time."""
+    name = (name or "").strip().lower()
+    return any(n.strip().lower() == name for n in core.sheet_names_for(section, key))
+
+
+def _sheet_state(section: str, key: str, chosen: str, available: list) -> str:
+    if not available:
+        return "nofile"
+    if chosen not in available:
+        return "absent"
+    return "known" if sheet_known(section, key, chosen) else "guessed"
+
+
+def sheet_rows(job: Job) -> dict:
+    """
+    What the Sheets step shows: {'weekly': row, 'dt': [row, ...]}, row = {section, key, label, options, chosen,
+    state}; state: 'known' / 'guessed' / 'absent' (not in the file) / 'nofile'.
+    """
+    weekly = {"section": "WEEKLY_CONFIG", "key": "sheet_name",
+              "label": f"Weekly OSS data  ·  {len(config.WEEKLY_CONFIG['charts'])} charts",
+              "options": job.weekly_sheets, "chosen": job.weekly_sheet or config.WEEKLY_CONFIG["sheet_name"]}
+    weekly["state"] = _sheet_state("WEEKLY_CONFIG", "sheet_name", weekly["chosen"], job.weekly_sheets)
+    labels = config.DT_CONFIG.get("sheet_labels", {})
+    dt = []
+    for key, default_name in config.DT_CONFIG["sheets"].items():
+        text = labels.get(key, key).strip().rstrip(":")
+        text = text[5:] if text.startswith("DT - ") else text
+        text = text[:-6] if text.endswith(" Sheet") else text
+        chosen = job.dt_sheets.get(key, default_name)
+        dt.append({"section": "DT_CONFIG", "key": key, "label": text, "options": job.dt_sheet_names,
+                   "chosen": chosen, "state": _sheet_state("DT_CONFIG", key, chosen, job.dt_sheet_names)})
+    return {"weekly": weekly, "dt": dt}
+
+
+def set_sheet(job: Job, section: str, key: str, name: str):
+    if section == "WEEKLY_CONFIG":
+        job.weekly_sheet = name
+    else:
+        job.dt_sheets[key] = name
+
+
+def sheets_state(job: Job) -> tuple:
+    """Sidebar status of the Sheets step: ('done' | 'check' | 'pending', hint)."""
+    if not job.has_weekly():
+        return "pending", "Weekly + DT sheets"
+    rows = sheet_rows(job)
+    use = [rows["weekly"]] + ([] if core.no_dt_mode() or not job.dt else rows["dt"])
+    absent = sum(1 for r in use if r["state"] == "absent")
+    guessed = sum(1 for r in use if r["state"] == "guessed")
+    if absent:
+        return "check", f"{absent} sheet(s) not in the file"
+    if guessed:
+        return "check", f"{guessed} guessed sheet(s)"
+    if not job.dt and not core.no_dt_mode():
+        return "check", "No Drive Test file yet"
+    return "done", "All sheets known"

@@ -161,6 +161,7 @@ QPushButton#ghost:hover {{ background: #EAF2F6; border-radius: 8px; }}
 QComboBox {{ background: #FFFFFF; border: 1px solid #C9D6DE; border-radius: 9px; padding: 6px 12px;
             font-size: 13px; min-height: 22px; }}
 QComboBox:hover {{ border-color: {PRIMARY}; }}
+QComboBox:disabled {{ background: #F4F7F9; color: #8A98A3; border-color: #DDE4E9; }}
 QComboBox::drop-down {{ border: none; width: 30px; }}
 QComboBox::down-arrow {{ image: url("{ICONS}/chevron-down.svg"); width: 12px; height: 12px; }}
 QComboBox QAbstractItemView {{ border: 1px solid {LINE}; selection-background-color: #E4EFF5;

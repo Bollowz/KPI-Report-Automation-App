@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
 
 from . import job as jobs
 from .files_step import FilesPage
+from .sheets_step import SheetsPage
 from .theme import build_qss, ltr, ui_font_family
 from .widgets import SeverityCard, StepButton, card, label, page_shell, set_prop, shadow
 
@@ -29,7 +30,8 @@ STEPS = [  # (name, hint before anything is done)
     ("Generate", "KPI + final report"),
     ("Reply", "Outlook Reply-All"),
 ]
-FILES = 1
+FILES, SHEETS = 1, 2
+PORTED = (FILES, SHEETS)
 
 
 # ---------------------------------------------------------------- background work
@@ -198,6 +200,9 @@ class MainWindow(QMainWindow):
             if i == FILES:
                 self.files = FilesPage(self.job, self.run)
                 self.stack.addWidget(self.files)
+            elif i == SHEETS:
+                self.sheets = SheetsPage(self.job, self.show_states)
+                self.stack.addWidget(self.sheets)
             else:
                 self.stack.addWidget(not_ported_page(name))
         self.select(FILES)
@@ -230,7 +235,7 @@ class MainWindow(QMainWindow):
         self.step_group = QButtonGroup(side)
         self.steps = []
         for i, (name, hint) in enumerate(STEPS):
-            btn = StepButton(name, hint if i == FILES else "Not in the new window yet", "pending")
+            btn = StepButton(name, hint if i in PORTED else "Not in the new window yet", "pending")
             self.step_group.addButton(btn, i)
             lay.addWidget(btn)
             self.steps.append(btn)
@@ -251,7 +256,7 @@ class MainWindow(QMainWindow):
         if self._busy:
             return
         self._busy = True
-        self.files.setEnabled(False)
+        self.stack.setEnabled(False)
         self.status.busy(text)
         QApplication.setOverrideCursor(Qt.BusyCursor)
         self.job.status = ("", "note")
@@ -263,7 +268,7 @@ class MainWindow(QMainWindow):
     def _end(self):
         QApplication.restoreOverrideCursor()
         self._busy = False
-        self.files.setEnabled(True)
+        self.stack.setEnabled(True)
         self.status.idle()
 
     def _finished(self):
@@ -281,11 +286,16 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "Unexpected Error", details)
         self.job_changed.emit()
 
+    def show_states(self):
+        """The sidebar status of the ported steps."""
+        self.steps[FILES].set_status(*jobs.files_state(self.job))
+        self.steps[SHEETS].set_status(*jobs.sheets_state(self.job))
+
     def show_job(self):
         self.files.refresh()
+        self.sheets.refresh()
         self.header.show_job(self.job)
-        state, hint = jobs.files_state(self.job)
-        self.steps[FILES].set_status(state, hint)
+        self.show_states()
         text, kind = self.job.status
         if text:
             self.status.show_message(text, kind)
