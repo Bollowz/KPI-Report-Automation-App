@@ -10,6 +10,7 @@ import json
 import hashlib
 import math
 import shutil
+import sys
 import tempfile
 import time
 import traceback
@@ -7794,6 +7795,15 @@ class TelecomReportGUI:
 
 
 if __name__ == "__main__":
+    # The new (PySide6) window is the app; 'python main.py --classic' opens this tkinter window instead.
+    if "--classic" not in sys.argv:
+        sys.modules.setdefault("main", sys.modules["__main__"])  # ui_qt uses this module, not a second copy
+        try:
+            from ui_qt.app import main as qt_main
+        except ImportError as e:  # PySide6 not installed: fall back to the classic window
+            print(f"The new window is not available ({e}) - opening the classic window.")
+        else:
+            qt_main()
     enable_dpi_awareness()  # sharp text at 125% / 150% display scaling (must come before tk.Tk())
     root = tk.Tk()
     ttk.Style(root).configure("Treeview", rowheight=S(22))  # list rows tall enough for the sharper text

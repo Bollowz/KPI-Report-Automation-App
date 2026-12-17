@@ -10,13 +10,13 @@ import os
 import sys
 
 from PySide6.QtCore import QTimer, Qt
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QMainWindow, QProgressBar,
     QPushButton, QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from .theme import build_qss, ltr, ui_font_family
+from .theme import apply_theme, ltr
 from .widgets import (
     MetricTile, SeverityCard, StepButton, ToggleSwitch, card, divider, label, page_shell, pill, segmented, shadow,
 )
@@ -362,10 +362,7 @@ def main():
         shots = sys.argv[sys.argv.index("--shots") + 1]
         os.makedirs(shots, exist_ok=True)
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
-    family = ui_font_family()
-    app.setFont(QFont(family, 10))
-    app.setStyleSheet(build_qss(family))
+    family = apply_theme(app)
     win = PrototypeWindow()
     win.show()
     if shots:

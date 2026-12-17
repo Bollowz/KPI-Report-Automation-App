@@ -9,7 +9,6 @@ import sys
 import traceback
 
 from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
-from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFrame, QHBoxLayout, QMainWindow, QMessageBox, QProgressBar,
     QScrollArea, QStackedWidget, QVBoxLayout, QWidget,
@@ -25,7 +24,7 @@ from .generate_step import GeneratePage
 from .reply_step import ReplyPage
 from .metrics_step import MetricsPage
 from .sheets_step import SheetsPage
-from .theme import build_qss, ltr, ui_font_family
+from .theme import apply_theme, ltr
 from .widgets import StepButton, label, set_prop, shadow
 
 STEPS = [  # (name, hint before anything is done)
@@ -364,10 +363,7 @@ def main():
     weekly = args[args.index("--weekly") + 1] if "--weekly" in args else None
     shots = args[args.index("--shots") + 1] if "--shots" in args else None
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
-    family = ui_font_family()
-    app.setFont(QFont(family, 10))
-    app.setStyleSheet(build_qss(family))
+    apply_theme(app)
     win = MainWindow()
     win.show()
 

@@ -2,7 +2,8 @@
 import os
 import re
 
-from PySide6.QtGui import QFontDatabase
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
 from PySide6.QtWidgets import QApplication
 
 # ---------------------------------------------------------------- colours (rules kept from main.py)
@@ -63,6 +64,39 @@ def ui_font_family() -> str:
     return QApplication.font().family()
 
 
+def light_palette() -> QPalette:
+    """The app's colours for Qt's own widgets and dialogs (message boxes, file pickers) - always light."""
+    p = QPalette()
+    for role, color in ((QPalette.Window, PAGE_BG), (QPalette.WindowText, INK), (QPalette.Base, "#FFFFFF"),
+                        (QPalette.AlternateBase, "#F4F7F9"), (QPalette.Text, INK), (QPalette.Button, "#FFFFFF"),
+                        (QPalette.ButtonText, INK), (QPalette.ToolTipBase, "#FFFFFF"), (QPalette.ToolTipText, INK),
+                        (QPalette.PlaceholderText, "#8A98A3"), (QPalette.Highlight, "#CFE3EE"),
+                        (QPalette.HighlightedText, INK), (QPalette.Link, PRIMARY), (QPalette.BrightText, "#FFFFFF"),
+                        (QPalette.Light, "#FFFFFF"), (QPalette.Midlight, "#EEF2F5"), (QPalette.Mid, "#C9D6DE"),
+                        (QPalette.Dark, "#9FB0BC"), (QPalette.Shadow, "#6B7A85")):
+        p.setColor(role, QColor(color))
+    for role, color in ((QPalette.WindowText, "#8A98A3"), (QPalette.Text, "#8A98A3"),
+                        (QPalette.ButtonText, "#8A98A3")):
+        p.setColor(QPalette.Disabled, role, QColor(color))
+    return p
+
+
+def apply_theme(app: QApplication) -> str:
+    """
+    The look on the whole app: light even when Windows is in dark mode (Qt would otherwise draw its own dialogs
+    dark, under our dark text), Fusion style, the UI font and the style sheet. Returns the font family.
+    """
+    hints = app.styleHints()
+    if hasattr(hints, "setColorScheme"):  # Qt 6.8+
+        hints.setColorScheme(Qt.ColorScheme.Light)
+    app.setStyle("Fusion")
+    app.setPalette(light_palette())
+    family = ui_font_family()
+    app.setFont(QFont(family, 10))
+    app.setStyleSheet(build_qss(family))
+    return family
+
+
 # ---------------------------------------------------------------- style sheet
 ICONS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons").replace("\\", "/")
 
@@ -71,6 +105,15 @@ def build_qss(font: str) -> str:
     return f"""
 * {{ font-family: "{font}", "Segoe UI"; color: {INK}; }}
 QMainWindow, #page {{ background: {PAGE_BG}; }}
+QMessageBox, QFileDialog, QColorDialog, QInputDialog {{ background: #FFFFFF; }}
+QMessageBox QLabel {{ color: {INK}; font-size: 13px; }}
+QMessageBox QPushButton, QFileDialog QPushButton, QColorDialog QPushButton {{
+    background: #FFFFFF; color: {PRIMARY}; border: 1px solid #C9D6DE; border-radius: 8px; padding: 6px 18px;
+    min-width: 64px; font-weight: 600; }}
+QMessageBox QPushButton:hover, QFileDialog QPushButton:hover, QColorDialog QPushButton:hover {{
+    background: #F0F6F9; border-color: {PRIMARY}; }}
+QMessageBox QPushButton:default {{ background: {PRIMARY}; color: #FFFFFF; border-color: {PRIMARY}; }}
+QToolTip {{ background: #FFFFFF; color: {INK}; border: 1px solid {LINE}; padding: 4px 6px; }}
 QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
 
 /* sidebar */
