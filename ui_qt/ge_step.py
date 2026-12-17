@@ -1,6 +1,6 @@
 """
 Google Earth Map step (tkinter Step 4): ① the 2G points -> .txt + EDITED .kmz, opened in Google Earth Pro;
-② a screenshot of the map view. The Custom Map window is not ported yet.
+② a screenshot of the map view; and the Custom Map window (any .kmz + any sheet / metric).
 """
 import os
 import traceback
@@ -13,6 +13,7 @@ import google_earth
 import main as core
 
 from . import job as jobs
+from .custom_map import CustomMapDialog
 from .theme import ltr
 from .widgets import SeverityCard, card, label, page_shell, shadow
 
@@ -65,14 +66,15 @@ class GoogleEarthPage(QWidget):
         sl.addLayout(row)
         lay.addWidget(shot)
 
-        custom, cl = card("Custom map", "Any .kmz + any Drive Test sheet and metric, coloured by value ranges.")
+        custom, cl = card("Custom map", "Any .kmz + any Drive Test sheet and metric, coloured by value ranges, "
+                                        "optionally split inside / outside a shape drawn in the .kmz.")
         row = QHBoxLayout()
         btn = QPushButton("🎨  Custom Map…")
         btn.setObjectName("secondary")
-        btn.setEnabled(False)
+        btn.clicked.connect(self.open_custom_map)
         row.addWidget(btn)
-        row.addWidget(label("Not in the new window yet: use the classic window (.venv\\Scripts\\python.exe main.py).",
-                            "hint", wrap=True), 1)
+        row.addWidget(label("Independent of the job: starts with this job's Drive Test file and .kmz when there "
+                            "is one.", "hint", wrap=True), 1)
         cl.addLayout(row)
         lay.addWidget(custom)
         lay.addStretch(1)
@@ -113,6 +115,20 @@ class GoogleEarthPage(QWidget):
                                          [("out", f"✓ Screenshot saved ({w}×{h}) → {out_png}")])
         self.job.status = (f"Screenshot saved: {os.path.basename(out_png)}", "ok")
         self.on_change()
+
+    # ---------- custom map (tkinter open_custom_map) ----------
+    def open_custom_map(self):
+        dt = self.job.dt.strip()
+        has_dt = bool(dt) and os.path.isfile(dt)
+        kmz = ""
+        if has_dt:
+            try:
+                sources = google_earth.find_source_kmz(os.path.dirname(os.path.abspath(dt)))
+                kmz = sources[0] if len(sources) == 1 else ""
+            except OSError:
+                pass
+        self.custom_map = CustomMapDialog(self.window(), excel_path=dt if has_dt else "", kmz_path=kmz)
+        self.custom_map.show()
 
     # ---------- show ----------
     def refresh(self):

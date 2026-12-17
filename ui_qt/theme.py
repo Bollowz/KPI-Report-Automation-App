@@ -165,6 +165,21 @@ QCheckBox {{ spacing: 9px; font-size: 12px; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1px solid #9FB0BC; border-radius: 4px; background: #FFFFFF; }}
 QCheckBox::indicator:hover {{ border-color: {PRIMARY}; }}
 QCheckBox::indicator:checked {{ background: {PRIMARY}; border-color: {PRIMARY}; image: url("{ICONS}/check.svg"); }}
+QLineEdit {{ background: #FFFFFF; border: 1px solid #C9D6DE; border-radius: 9px; padding: 6px 10px;
+            font-size: 13px; min-height: 22px; }}
+QLineEdit:hover, QLineEdit:focus {{ border-color: {PRIMARY}; }}
+QLineEdit[bad="true"] {{ background: #FDECEA; border-color: #C62828; }}
+QLineEdit:read-only {{ background: #F4F7F9; color: #42525C; }}
+QPushButton#tool {{ background: #FFFFFF; color: #42525C; border: 1px solid #C9D6DE; border-radius: 7px;
+                   padding: 3px 8px; font-size: 12px; min-width: 14px; }}
+QPushButton#tool:hover {{ background: #F0F6F9; border-color: {PRIMARY}; color: {PRIMARY}; }}
+QPushButton#primary:disabled {{ background: #C9D3DA; color: #F4F7F9; }}
+QPushButton#secondary:disabled {{ background: #F4F7F9; color: #A3B0B9; border-color: #DDE4E9; }}
+QPushButton#tool:disabled {{ color: #B5C0C8; border-color: #E2E8EC; }}
+QPushButton#swatch {{ border: 1px solid rgba(0,0,0,0.25); border-radius: 7px; min-height: 26px; }}
+#bottomBar {{ background: #FFFFFF; border-top: 1px solid {LINE}; }}
+#rangeHead {{ font-size: 11px; font-weight: 700; color: #6B7B86; }}
+#hint[kind="bad"] {{ color: #C62828; font-weight: 600; }}
 QComboBox:disabled {{ background: #F4F7F9; color: #8A98A3; border-color: #DDE4E9; }}
 QComboBox::drop-down {{ border: none; width: 30px; }}
 QComboBox::down-arrow {{ image: url("{ICONS}/chevron-down.svg"); width: 12px; height: 12px; }}
