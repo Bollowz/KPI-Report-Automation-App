@@ -41,6 +41,58 @@ def get_inbox_subfolder(path_parts: list):
     return folder
 
 
+def get_mail_folders(paths: list) -> list:
+    """
+    [(label, folder)] for each path under the Inbox ([] = the Inbox itself, ["KPIs"] = Inbox -> KPIs).
+    A missing folder is skipped; OutlookError only if none of them is found.
+    """
+    found, errors = [], []
+    for parts in paths:
+        try:
+            folder = get_inbox_subfolder(parts)
+        except OutlookError as e:
+            errors.append(str(e))
+            continue
+        found.append((folder.Name if not parts else " → ".join(parts), folder))
+    if not found:
+        raise OutlookError("\n\n".join(errors) or "No mail folder to read.")
+    return found
+
+
+_MSG_ID = "http://schemas.microsoft.com/mapi/proptag/0x1035001F"  # PR_INTERNET_MESSAGE_ID
+
+
+def _mail_key(m: dict):
+    """Same email in two folders (e.g. copied by a rule into KPIs) -> same key."""
+    try:
+        mid = m["item"].PropertyAccessor.GetProperty(_MSG_ID)
+        if mid:
+            return ("id", mid)
+    except Exception:
+        pass
+    return ("x", m["subject"].strip(), m["received"], m["sender_email"].lower())
+
+
+def list_mails_in(folders: list, limit: int = 500) -> list:
+    """
+    Emails of several folders [(label, folder)], newest first. An email found in more than one folder is listed
+    once (the copy of the first folder given) with every folder in m['folders']; m['folder'] = its own folder.
+    """
+    merged, seen = [], {}
+    for label, folder in folders:
+        for m in list_mails(folder, limit):
+            key = _mail_key(m)
+            if key in seen:
+                if label not in seen[key]["folders"]:
+                    seen[key]["folders"].append(label)
+                continue
+            m["folder"], m["folders"] = label, [label]
+            seen[key] = m
+            merged.append(m)
+    merged.sort(key=lambda m: m["received"], reverse=True)
+    return merged
+
+
 def _to_datetime(t) -> datetime.datetime:
     return datetime.datetime(t.year, t.month, t.day, t.hour, t.minute, t.second)
 

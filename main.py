@@ -5,11 +5,13 @@ import re
 import copy
 import datetime
 import difflib
+import gc
 import json
 import hashlib
 import math
 import shutil
 import tempfile
+import time
 import traceback
 import tkinter as tk
 from tkinter import colorchooser, filedialog, messagebox, ttk
@@ -271,6 +273,89 @@ _RESULT_STYLES = {  # kind -> (prefix, color, font[, background])
     "next":    ("➜  ", "#0F5C7E", ("Segoe UI", 11, "bold")),
 }
 _HEADER_COLORS = {"ok": "#0F5C7E", "warn": "#B25900", "fail": "#C62828"}
+_LRM = "‎"
+LAST_RESULTS = {}  # the last summary shown: {title, sections, footer, intro} (reopened by 'Show Last Summary')
+
+
+def ltr_text(text: str) -> str:
+    """
+    Keeps «old» → «new» in reading order on screen: between two Arabic quotes the arrow would be laid out
+    right-to-left (new shown first). Left-to-right marks around the quotes / arrow keep each quote in place.
+    """
+    return (text.replace("«", _LRM + "«").replace("»", "»" + _LRM)
+            .replace("→", _LRM + "→" + _LRM))
+
+
+def _merge_repeats(items: list) -> list:
+    """The same line twice (e.g. the period written twice in the report) -> once, with '(×2)'."""
+    counts = {}
+    for it in items:
+        counts[it] = counts.get(it, 0) + 1
+    return [(k, t + (f"   (×{counts[(k, t)]})" if counts[(k, t)] > 1 else "")) for k, t in counts]
+
+
+class ProgressWindow:
+    """
+    A small window with a progress bar for long jobs (download, report generation):
+        p = ProgressWindow(root, "Generating the KPI report")
+        p.step("Drawing charts...", 0.4)   # 0..1
+        p.close()
+    Not modal and not on top, so questions asked during the job (message boxes, choices) stay visible.
+    """
+
+    def __init__(self, parent_root, title: str):
+        self.root = parent_root
+        self.value = 0.0
+        self.win = tk.Toplevel(parent_root)
+        self.win.title(title)
+        self.win.resizable(False, False)
+        self.win.transient(parent_root)
+        self.win.protocol("WM_DELETE_WINDOW", lambda: None)  # closed by the job when it ends
+        self.win.configure(bg="white")
+        tk.Label(self.win, text=title, font=("Segoe UI", 12, "bold"), fg="#0F5C7E", bg="white",
+                 anchor="w").pack(fill="x", padx=18, pady=(14, 4))
+        style = ttk.Style(self.win)
+        style.configure("Job.Horizontal.TProgressbar", troughcolor="#E6EEF2", background="#0F8A5F", thickness=18)
+        self.bar = ttk.Progressbar(self.win, length=460, maximum=100, mode="determinate",
+                                   style="Job.Horizontal.TProgressbar")
+        self.bar.pack(fill="x", padx=18, pady=4)
+        row = tk.Frame(self.win, bg="white")
+        row.pack(fill="x", padx=18, pady=(2, 14))
+        self.text = tk.Label(row, text="Starting...", font=("Segoe UI", 10), fg="#333333", bg="white",
+                             anchor="w", width=52)
+        self.text.pack(side="left")
+        self.pct = tk.Label(row, text="0%", font=("Segoe UI", 10, "bold"), fg="#0F8A5F", bg="white")
+        self.pct.pack(side="right")
+        self.win.update_idletasks()
+        x = parent_root.winfo_rootx() + (parent_root.winfo_width() - self.win.winfo_width()) // 2
+        y = parent_root.winfo_rooty() + 60
+        self.win.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self._refresh()
+
+    def step(self, text=None, value=None):
+        """New text and/or position (0..1, never goes back)."""
+        if not self.win.winfo_exists():
+            return
+        if value is not None:
+            self.value = max(self.value, min(1.0, float(value)))
+        if text:
+            self.text.config(text=text if len(text) <= 70 else text[:67] + "...")
+        self._refresh()
+
+    def span(self, start: float, end: float):
+        """progress(text, i, n) for a sub-task that fills the bar from start to end."""
+        def report(text=None, i=0, n=1):
+            self.step(text, start + (end - start) * (i / n if n else 1))
+        return report
+
+    def _refresh(self):
+        self.bar["value"] = self.value * 100
+        self.pct.config(text=f"{self.value:.0%}")
+        self.win.update_idletasks()
+
+    def close(self):
+        if self.win.winfo_exists():
+            self.win.destroy()
 
 
 def show_results_window(parent_root, title: str, sections: list, footer: list = None, intro: str = ""):
@@ -279,6 +364,11 @@ def show_results_window(parent_root, title: str, sections: list, footer: list = 
     sections: [{title, state 'ok'|'warn'|'fail', subtitle, items: [(kind, text)]}], kinds as in _RESULT_STYLES.
     footer: [(kind, text)] shown after the sections.
     """
+    LAST_RESULTS.clear()
+    LAST_RESULTS.update(title=title, sections=copy.deepcopy(sections), footer=list(footer or []), intro=intro)
+    on_saved = getattr(parent_root, "_on_results_saved", None)
+    if on_saved:
+        on_saved()
     win = tk.Toplevel(parent_root)
     win.title(title)
     win.geometry("940x760")
@@ -308,9 +398,9 @@ def show_results_window(parent_root, title: str, sections: list, footer: list = 
     box.tag_configure("sep", font=("Segoe UI", 2), background="#D9D9D9")
 
     def add_items(items):
-        for kind, text in items:
+        for kind, text in _merge_repeats(items):
             prefix = _RESULT_STYLES.get(kind, ("", None, None))[0]
-            box.insert("end", prefix + text + "\n", kind if kind in _RESULT_STYLES else ())
+            box.insert("end", prefix + ltr_text(text) + "\n", kind if kind in _RESULT_STYLES else ())
 
     if intro:
         box.insert("end", intro + "\n", "intro")
@@ -549,7 +639,9 @@ def resolve_columns(
 # ==========================================
 # 1. CHART GENERATION ENGINE (WEEKLY OSS)
 # ==========================================
-def generate_weekly_charts(weekly_path: str, selected_sheet: str, warnings_list: list, parent_root=None) -> dict:
+def generate_weekly_charts(weekly_path: str, selected_sheet: str, warnings_list: list, parent_root=None,
+                           progress=None) -> dict:
+    """progress(text, i, n): called before each chart (i of n) and once at the end (n of n)."""
     cfg = config.WEEKLY_CONFIG
     style = config.CHART_STYLE
     file_label = os.path.basename(weekly_path)
@@ -607,7 +699,11 @@ def generate_weekly_charts(weekly_path: str, selected_sheet: str, warnings_list:
 
     chart_images = {}
 
-    for tag, (metric_key, agg_func, is_pct, net_filter) in cfg["charts"].items():
+    n_charts = len(cfg["charts"])
+    for i_chart, (tag, (metric_key, agg_func, is_pct, net_filter)) in enumerate(cfg["charts"].items()):
+        if progress:
+            progress(f"Drawing chart {i_chart + 1} of {n_charts}: {net_filter} "
+                     f"{cfg['metric_titles'].get(metric_key, metric_key)}", i_chart, n_charts)
         sheet = sheet_of[net_filter]
         df, col_map = load(sheet, [n for n in nets if sheet_of[n] == sheet])
         date_col, net_col = col_map["date_col"], col_map["network_col"]
@@ -723,6 +819,8 @@ def generate_weekly_charts(weekly_path: str, selected_sheet: str, warnings_list:
         buf.seek(0)
         chart_images[tag] = buf
 
+    if progress:
+        progress(f"{n_charts} charts drawn", n_charts, n_charts)
     return chart_images
 
 
@@ -755,15 +853,37 @@ def extract_dt_metrics_2g3g(dt_path: str, selected_sheets: dict, warnings_list: 
         {k: cols[k] for k in ["attempt", "setup", "established", "end"]},
         s_cdr, file_label, warnings_list, parent_root, "DT_CONFIG"
     )
-    attempts = int(df_cdr[cdr_map["attempt"]].notna().sum())
-    setups = int(df_cdr[cdr_map["setup"]].notna().sum())
-    established = int(df_cdr[cdr_map["established"]].notna().sum())
-    ended = int(df_cdr[cdr_map["end"]].notna().sum())
+    def call_counts(df):
+        n = {k: int(df[cdr_map[k]].notna().sum()) for k in ("attempt", "setup", "established", "end")}
+        n["blocks"], n["drops"] = max(0, n["attempt"] - n["setup"]), max(0, n["established"] - n["end"])
+        n["blocks_pct"] = n["blocks"] / n["attempt"] * 100.0 if n["attempt"] else 0.0
+        n["drops_pct"] = n["drops"] / n["established"] * 100.0 if n["established"] else 0.0
+        return n
 
-    blocks = max(0, attempts - setups)
-    drops = max(0, established - ended)
-    blocks_pct = (blocks / attempts * 100.0) if attempts > 0 else 0.0
-    drops_pct = (drops / established * 100.0) if established > 0 else 0.0
+    def summary(n):
+        return (f"{n['attempt']} calls,  {n['drops']} drops ({n['drops_pct']:.2f}%),  "
+                f"{n['blocks']} blocks ({n['blocks_pct']:.2f}%)")
+    counts = call_counts(df_cdr)
+    # Events logged twice (software glitch)? Counted again without the copies; you choose when it matters
+    clean, analysis = dedupe_call_events(df_cdr, {k: cdr_map[k] for k in ("attempt", "setup", "established", "end")},
+                                         thresh.get("duplicate_event_seconds", 3.0))
+    method = "raw"
+    if analysis and analysis["n_dups"]:
+        counts2 = call_counts(clean)
+        limit = thresh.get("red_flag_pct", 10.0)
+        method = choose_call_counting(dt_path, file_label, analysis, summary(counts), summary(counts2),
+                                      counts["drops_pct"] > limit or counts["blocks_pct"] > limit, parent_root)
+        used, other = (counts2, counts) if method == "dedup" else (counts, counts2)
+        warnings_list.append(
+            f"[{file_label} | {s_cdr}] {analysis['n_dups']} call event(s) logged twice - counted "
+            f"{'WITHOUT the copies' if method == 'dedup' else 'AS RECORDED'}: {summary(used)}  "
+            f"(the other way: {summary(other)})")
+        counts = used
+    # 'Call End' right after another 'Call End' (same check as 2G-4G), in the counted events
+    seq = count_call_events(clean if method == "dedup" else df_cdr, {k: cdr_map[k] for k in ("attempt", "setup", "end")})
+    warnings_list += call_anomaly_flags(file_label, s_cdr, {"double_ends": seq["double_ends"]})
+    attempts, setups, established = counts["attempt"], counts["setup"], counts["established"]
+    blocks, drops, blocks_pct, drops_pct = counts["blocks"], counts["drops"], counts["blocks_pct"], counts["drops_pct"]
     warnings_list += call_red_flags(file_label, attempts, blocks, drops, established)
 
     # --- B. 2G Idle - received level ---
@@ -971,6 +1091,49 @@ def rfp_red_flags(file_label: str, numbers: dict, checks: list) -> list:
     return flags
 
 
+_OP_TEXT = {">=": "≥", "<=": "≤", "<": "<", ">": ">"}
+
+
+def _num(text):
+    """'43.33%' / '-71.2' / '7.10 Mbps' -> float, None if no number."""
+    m = re.search(r"-?\d+(?:\.\d+)?", str(text or "").replace(",", ""))
+    return float(m.group()) if m else None
+
+
+def metric_checks(metrics: dict) -> list:
+    """
+    The extracted Drive Test values checked against the thresholds in config, for the big metrics window:
+    [(label, value text, rule text, ok True/False/None)]. The active report type's RFP checks (2G-4G),
+    the red flag % for call drops / failures, and the bad-signal limit for the average signals.
+    """
+    cfg = getattr(config, config.TEMPLATES[active_template()]["dt"])
+    th = cfg.get("thresholds", {})
+    by_key = {key: metrics.get(tag) for tag, key in cfg.get("placeholders", {}).items()}
+    rows, done = [], set()
+
+    def add(label, key, op, limit, unit=""):
+        text = by_key.get(key)
+        v = _num(text)
+        ok = None if v is None else {">=": v >= limit, "<=": v <= limit, "<": v < limit, ">": v > limit}[op]
+        shown = "no data" if text in (None, "", "-") else f"{text}{'' if str(text).strip().endswith(unit.strip()) else unit}"
+        rows.append((label, shown, f"{_OP_TEXT[op]} {limit:g}{unit}", ok))
+        done.add((key, op))
+
+    for c in cfg.get("rfp_checks", []):
+        add(c["label"], c["value"], c["op"], c["limit"], c.get("unit", ""))
+    red = th.get("red_flag_pct")
+    if red is not None:
+        for key, label in (("drops_pct", "Call drop rate - red flag"), ("blocks_pct", "Call failure (block) rate - red flag")):
+            if key in by_key:
+                add(label, key, "<=", red, "%")
+    rx = th.get("rx_min_dbm")
+    if rx is not None:
+        for key, label in (("avg_2g", "Average 2G signal"), ("avg_3g", "Average 3G signal")):
+            if key in by_key and (key, ">=") not in done:
+                add(label, key, ">=", rx, " dBm")
+    return rows
+
+
 def count_call_events(df: pd.DataFrame, cols: dict) -> dict:
     """
     Calls from the event columns, row by row in time order ('attempt' needed; 'setup', 'end', 'drop' optional).
@@ -985,11 +1148,31 @@ def count_call_events(df: pd.DataFrame, cols: dict) -> dict:
     has_setup, has_end = "setup" in cols, ("end" in cols or "drop" in cols)
     attempts = setups = drops = unsure = odd = 0
     state = None  # None / 'attempt' / 'setup' / 'ended'
-    for _, row in df.iterrows():
+    # Anomalies (drive test software glitch?): a call end right after another call end, and a 'drop' whose
+    # next attempt comes only seconds after the setup (a real call lasts longer) - [(Excel row, time)]
+    time_col = _find_col(df, config.GOOGLE_EARTH["columns"]["gps_time"])
+    quick = getattr(config, "DT_CONFIG_2G_4G", {}).get("thresholds", {}).get("min_call_seconds", 5.0)
+    double_ends, quick_drops, setup_at = [], [], None
+
+    def when(i):
+        t = df.at[i, time_col] if time_col is not None else None
+        t = _fmt_time(t) if t is not None and not isinstance(t, str) else (str(t).strip() if t is not None else "")
+        return f"row {df.index.get_loc(i) + 2}" + (f" {t}" if t else "")
+
+    def secs(i):
+        if time_col is None:
+            return None
+        t = pd.to_datetime(str(df.at[i, time_col]), errors="coerce")
+        return None if pd.isna(t) else t.hour * 3600 + t.minute * 60 + t.second + t.microsecond / 1e6
+
+    for i, row in df.iterrows():
         has = {k: pd.notna(row[c]) and str(row[c]).strip() != "" for k, c in cols.items()}
         if has.get("attempt"):
             if state == "setup" and has_end:
                 drops += 1
+                now = secs(i)
+                if setup_at is not None and now is not None and 0 <= now - setup_at < quick:
+                    quick_drops.append(when(i))
             elif state == "attempt" and not has_setup:
                 unsure += 1
             attempts += 1
@@ -999,9 +1182,12 @@ def count_call_events(df: pd.DataFrame, cols: dict) -> dict:
                 odd += 1  # setup without an attempt before it
             setups += 1
             state = "setup"
+            setup_at = secs(i)
         if has.get("drop") or has.get("end"):
             if state == "attempt" and not has_setup:
                 setups += 1  # it ended, so it was set up
+            elif state == "ended":
+                double_ends.append(when(i))  # a call end right after another call end
             elif state != "setup":
                 odd += 1  # end without a set-up call
             if has.get("drop"):
@@ -1021,7 +1207,178 @@ def count_call_events(df: pd.DataFrame, cols: dict) -> dict:
     if setups > attempts:
         notes.append(f"more setups ({setups}) than attempts ({attempts}), please check")
     return {"attempts": attempts, "setups": setups, "drops": drops, "open": int(state == "setup" and has_end),
-            "unsure": unsure, "odd": odd, "notes": notes}
+            "unsure": unsure, "odd": odd, "notes": notes, "double_ends": double_ends, "quick_drops": quick_drops,
+            "quick_seconds": quick}
+
+
+# ---------- Duplicated call logging (drive test software glitch): detect, analyse, let the user choose ----------
+CALL_METHOD_CHOICES = {}  # (path, modified time) -> 'raw' / 'dedup': asked once per file (load), reused (generate)
+_EVENT_NAMES = {"attempt": "Call Attempt", "setup": "Call Setup", "established": "Call Established",
+                "end": "Call End", "drop": "Call Drop"}
+
+
+def _row_seconds(df: pd.DataFrame, time_col) -> list:
+    """Seconds of the day of every row (None when unreadable), from the Time column."""
+    out = []
+    for v in (df[time_col] if time_col is not None else [None] * len(df)):
+        if v is None or (not isinstance(v, str) and pd.isna(v)):
+            out.append(None)
+            continue
+        if isinstance(v, (datetime.time, datetime.datetime, pd.Timestamp)):
+            t = v
+        else:
+            t = pd.to_datetime(str(v).strip(), errors="coerce")
+            if pd.isna(t):
+                out.append(None)
+                continue
+        out.append(t.hour * 3600 + t.minute * 60 + t.second + t.microsecond / 1e6)
+    return out
+
+
+def _hms(s) -> str:
+    if s is None:
+        return "?"
+    s = s % 86400
+    return f"{int(s // 3600):02d}:{int(s % 3600 // 60):02d}:{s % 60:06.3f}"
+
+
+def dedupe_call_events(df: pd.DataFrame, cols: dict, window: float):
+    """
+    The event sheet with duplicated logging removed: an event (Call Attempt / Setup / End ...) that comes less than
+    `window` seconds after the same event kept before it is a second copy - its cell is blanked.
+    Returns (clean df, analysis dict) - analysis None when there is no Time column (can't tell).
+    """
+    time_col = _find_col(df, config.GOOGLE_EARTH["columns"]["gps_time"])
+    if time_col is None:
+        return df, None
+    secs = _row_seconds(df, time_col)
+    clean = df.copy()
+    last, kept, dup_gaps, raw = {}, {k: [] for k in cols}, {k: [] for k in cols}, {k: 0 for k in cols}
+    for pos, (i, row) in enumerate(df.iterrows()):
+        t = secs[pos]
+        for k, c in cols.items():
+            if not (pd.notna(row[c]) and str(row[c]).strip() != ""):
+                continue
+            raw[k] += 1
+            if t is not None and k in last and 0 <= t - last[k] < window:
+                dup_gaps[k].append(t - last[k])
+                clean.at[i, c] = None
+                continue
+            if t is not None:
+                last[k] = t
+            kept[k].append(t)
+    att = [t for t in kept.get("attempt", []) if t is not None]
+    ends = sorted(t for k in ("end", "drop") for t in kept.get(k, []) if t is not None)
+    durations = []
+    for a in att:
+        nxt = next((e for e in ends if e > a), None)
+        if nxt is not None:
+            durations.append(nxt - a)
+    known = [t for t in secs if t is not None]
+    analysis = {
+        "window": window, "raw": raw, "kept": {k: len(v) for k, v in kept.items()}, "dup_gaps": dup_gaps,
+        "n_dups": sum(len(v) for v in dup_gaps.values()),
+        "spacing": [b - a for a, b in zip(att, att[1:])], "durations": durations,
+        "start": min(known) if known else None, "end": max(known) if known else None, "rows": len(df),
+    }
+    return clean, analysis
+
+
+def describe_call_log(a: dict) -> list:
+    """The analysis as lines: what the sheet holds, how the events repeat, what the calls look like."""
+    def rng(v, unit=" s"):
+        return f"{min(v):.3f} to {max(v):.3f}{unit}" if v else "-"
+    lines = []
+    if a["start"] is not None:
+        lines.append(f"{a['rows']} rows, from {_hms(a['start'])} to {_hms(a['end'])} "
+                     f"(~{(a['end'] - a['start']) / 60:.0f} minutes)")
+    lines.append("Events as recorded: " + ",   ".join(f"{_EVENT_NAMES.get(k, k)}: {n}" for k, n in a["raw"].items()))
+    for k, gaps in a["dup_gaps"].items():
+        if gaps:
+            lines.append(f"{_EVENT_NAMES.get(k, k)}: {len(gaps)} logged twice - the copy comes {rng(gaps)} after it")
+    if all(len(a["dup_gaps"][k]) == a["kept"][k] for k in a["raw"] if a["raw"][k]):
+        lines.append(f"EVERY event is logged twice: {a['kept'].get('attempt', 0)} real call(s), "
+                     f"not {a['raw'].get('attempt', 0)}")
+    if a["spacing"]:
+        lines.append(f"A new call starts every {rng(a['spacing'])}")
+    if a["durations"]:
+        lines.append(f"Call duration (attempt to end): {rng(a['durations'])}")
+    return lines
+
+
+def choose_call_counting(dt_path: str, file_label: str, analysis, raw_text: str, dedup_text: str,
+                         raw_fails: bool, parent_root=None) -> str:
+    """
+    'raw' or 'dedup'. Asks only when events are logged twice AND the as-recorded numbers fail a threshold
+    (the answer is kept for this file); otherwise 'raw'.
+    """
+    if not analysis or not analysis["n_dups"]:
+        return "raw"
+    try:
+        key = (os.path.normcase(os.path.abspath(dt_path)), os.path.getmtime(dt_path))
+    except OSError:
+        key = (dt_path, None)
+    if key in CALL_METHOD_CHOICES:
+        return CALL_METHOD_CHOICES[key]
+    if not raw_fails or parent_root is None:
+        return "raw"
+    choice = {"v": "raw"}
+    win = tk.Toplevel(parent_root)
+    win.title("Drive Test Anomaly - Call Events Logged Twice")
+    win.configure(bg="white")
+    win.transient(parent_root)
+    win.grab_set()
+    tk.Label(win, text="⚠  The call events look logged twice (drive test software glitch?)", bg="white",
+             fg="#C00000", font=("Segoe UI", 13, "bold"), anchor="w").pack(fill="x", padx=18, pady=(14, 2))
+    tk.Label(win, text=ltr_text(file_label), bg="white", fg="#666666", font=("Segoe UI", 9),
+             anchor="w").pack(fill="x", padx=18)
+    box = tk.Text(win, wrap="word", font=("Segoe UI", 10), bg="#F8F9FA", relief="flat", width=96,
+                  height=len(describe_call_log(analysis)) + 1,
+                  padx=10, pady=6)
+    box.pack(fill="both", expand=True, padx=18, pady=8)
+    box.tag_configure("hot", foreground="#C00000", font=("Segoe UI", 10, "bold"))
+    for line in describe_call_log(analysis):
+        box.insert(tk.END, f"•  {line}\n", "hot" if line.startswith("EVERY") else ())
+    box.config(state="disabled")
+    tk.Label(win, text="Which numbers go into the report?", bg="white", font=("Segoe UI", 11, "bold"),
+             anchor="w").pack(fill="x", padx=18)
+
+    def pick(v):
+        choice["v"] = v
+        win.destroy()
+    for v, title, text, color in (
+            ("dedup", "✓  Remove the duplicates (recommended)", dedup_text, "#0F7B3F"),
+            ("raw", "As recorded in the sheet", raw_text, "#B25900")):
+        row = tk.Frame(win, bg="white")
+        row.pack(fill="x", padx=18, pady=3)
+        tk.Button(row, text=title, command=lambda v=v: pick(v), bg=color, fg="white", width=34,
+                  font=("Segoe UI", 10, "bold"), pady=4).pack(side="left")
+        tk.Label(row, text=text, bg="white", font=("Segoe UI", 10), anchor="w").pack(side="left", padx=12)
+    tk.Label(win, text=f"An event that repeats less than {analysis['window']:g} s after the same event is "
+                       f"taken as a copy (config: duplicate_event_seconds).", bg="white", fg="#777777",
+             font=("Segoe UI", 8, "italic"), anchor="w").pack(fill="x", padx=18, pady=(6, 12))
+    win.protocol("WM_DELETE_WINDOW", lambda: pick("raw"))
+    parent_root.wait_window(win)
+    CALL_METHOD_CHOICES[key] = choice["v"]
+    return choice["v"]
+
+
+def call_anomaly_flags(file_label: str, sheet: str, calls: dict) -> list:
+    """🚩 for a drive test whose call events look glitched (double 'Call End', 'drops' seconds after a setup)."""
+    def rows(lst):
+        return ", ".join(lst[:4]) + (f" ... (+{len(lst) - 4} more)" if len(lst) > 4 else "")
+    flags = []
+    if calls.get("double_ends"):
+        n = len(calls["double_ends"])
+        flags.append(f"{RED_FLAG}: Drive test ANOMALY - {n} 'Call End' right after another 'Call End' (no new call "
+                     f"between): {rows(calls['double_ends'])}. A glitch in the drive test software? Please check "
+                     f"the call events [{file_label} | {sheet}]")
+    if calls.get("quick_drops"):
+        n = len(calls["quick_drops"])
+        flags.append(f"{RED_FLAG}: Drive test ANOMALY - {n} of the {calls['drops']} drop(s) are a new 'Call Attempt' "
+                     f"less than {calls['quick_seconds']:g} s after the call setup (events logged twice?): "
+                     f"{rows(calls['quick_drops'])}. The drop rate may be wrong - please check [{file_label} | {sheet}]")
+    return flags
 
 
 def extract_dt_metrics_2g4g(dt_path: str, selected_sheets: dict, warnings_list: list, parent_root=None) -> dict:
@@ -1064,7 +1421,33 @@ def extract_dt_metrics_2g4g(dt_path: str, selected_sheets: dict, warnings_list: 
         if col is not None:
             cbr_map[k] = col
     calls = count_call_events(df_cbr, cbr_map)
+    # Events logged twice (software glitch)? Counted again without the copies; you choose when it matters
+    clean, analysis = dedupe_call_events(df_cbr, cbr_map, thresh.get("duplicate_event_seconds", 3.0))
+    if analysis and analysis["n_dups"]:
+        calls2 = count_call_events(clean, cbr_map)
+
+        def rates(c):
+            blocks_n = max(0, c["attempts"] - c["setups"])
+            return (c["drops"] / c["setups"] * 100.0 if c["setups"] else 0.0,
+                    blocks_n / c["attempts"] * 100.0 if c["attempts"] else 0.0, blocks_n)
+
+        def summary(c):
+            d, b, n_b = rates(c)
+            return f"{c['attempts']} calls,  {c['drops']} drops ({d:.2f}%),  {n_b} blocks ({b:.2f}%)"
+        drop_limit = min([thresh.get("red_flag_pct", 10.0)] + [c["limit"] for c in cfg.get("rfp_checks", [])
+                                                                if c["value"] == "drops_pct"])
+        raw_drop, raw_block, _ = rates(calls)
+        method = choose_call_counting(dt_path, file_label, analysis, summary(calls), summary(calls2),
+                                      raw_drop > drop_limit or raw_block > thresh.get("red_flag_pct", 10.0),
+                                      parent_root)
+        used_txt, other_txt = (summary(calls2), summary(calls)) if method == "dedup" else (summary(calls), summary(calls2))
+        warnings_list.append(
+            f"[{file_label} | {cbr}] {analysis['n_dups']} call event(s) logged twice - counted "
+            f"{'WITHOUT the copies' if method == 'dedup' else 'AS RECORDED'}: {used_txt}  (the other way: {other_txt})")
+        if method == "dedup":
+            calls = calls2
     warnings_list += [f"[{file_label} | {cbr}] {n}" for n in calls["notes"]]
+    warnings_list += call_anomaly_flags(file_label, cbr, calls)
     if calls["open"]:
         warnings_list.append(f"[{file_label} | {cbr}] the last call was set up but the file ends before its "
                              f"'Call End' - not counted as a drop")
@@ -2980,6 +3363,27 @@ def check_period_vs_weekly(final_path: str, wk_start, wk_end) -> list:
     return warnings
 
 
+def set_final_period(final_path: str, start, end) -> list:
+    """
+    Writes the Weekly OSS dates into every 'في الفترة من D/M/Y حتى D/M/Y' of the final report
+    (keeps Arabic/Western digits). Saves the file. Returns the change descriptions.
+    """
+    start, end = pd.Timestamp(start).date(), pd.Timestamp(end).date()
+    doc = Document(final_path)
+    rx, changes = _period_regex(), []
+    for p, t_nodes, text in list(_doc_paragraphs(doc)):
+        for m in reversed(list(rx.finditer(text))):
+            for g, day in ((4, end), (1, start)):  # end date first so the start offsets stay valid
+                old = text[m.start(g):m.end(g + 2)]
+                _write_rtl(t_nodes, m.start(g), m.end(g + 2), _date_text(day, old))
+            new_text = "".join(t.text or "" for t in t_nodes)
+            nm = rx.match(new_text, m.start())
+            changes.append(f"«{m.group(0)}» → «{nm.group(0) if nm else '?'}»")
+    if changes:
+        doc.save(final_path)
+    return list(reversed(changes))
+
+
 # ---------- First-year jobs: the final report has the go-live date instead of a year ----------
 def _golive_regex():
     g = config.FINAL_REPORT["golive"]
@@ -3707,6 +4111,11 @@ def excel_details(path: str) -> dict:
                     break
     out["kind"] = kind
     out["year"], out["date"], out["start"] = _date_summary(values, pick)
+    if kind == "dt" and out["date"] is None:  # e.g. 2G-4G layout (no 2G-3G signal sheet): every sheet's Date
+        counts = dt_day_counts(path)
+        if counts:
+            day = max(counts, key=counts.get)
+            out["year"], out["date"], out["start"] = str(day.year), day, min(counts)
     return out
 
 
@@ -3727,6 +4136,104 @@ def excel_date_tag(d: dict):
     if d.get("date") is not None:
         return f"{d['date'].day}-{d['date'].month}-{d['date'].year}"
     return None
+
+
+def dt_days(path: str) -> list:
+    """
+    The drive test day(s) of a DT file, sorted: every day in the Date columns of its sheets that holds a real
+    share of the points (2%+ or the most common day - one stray row is not another drive).
+    """
+    counts = dt_day_counts(path)
+    if not counts:
+        return []
+    total, top = sum(counts.values()), max(counts, key=counts.get)
+    return sorted(d for d, n in counts.items() if d == top or n >= 0.02 * total)
+
+
+def dt_day_counts(path: str) -> dict:
+    """{day: number of rows} over the Date columns of every sheet of a DT file (2G-3G and 2G-4G layouts)."""
+    try:
+        with excel_file(path) as xls:
+            counts = {}
+            for sheet in xls.sheet_names:
+                values = _date_column(xls, sheet, config.GOOGLE_EARTH["columns"]["gps_date"])
+                if values is None:
+                    continue
+                try:
+                    days = pd.to_datetime(values, errors="coerce", format="mixed").dropna().dt.normalize()
+                except (ValueError, TypeError):
+                    continue
+                for day, n in days.value_counts().items():
+                    counts[day] = counts.get(day, 0) + int(n)
+    except Exception:
+        return {}
+    return counts
+
+
+def dt_days_tag(days: list):
+    """'23-9-2026', '23-9-2026 & 29-9-2026', 3 days joined by ' & ', more -> 'first to last'. None if no day."""
+    if not days:
+        return None
+    fmt = [f"{d.day}-{d.month}-{d.year}" for d in days]
+    return " & ".join(fmt) if len(fmt) <= 3 else f"{fmt[0]} to {fmt[-1]}"
+
+
+def _name_has_day(stem: str, day) -> bool:
+    """Is this day already written in the file name (6-5-2026, 06.05.2026, 6_5_26, 2026-05-06 ...)?"""
+    d, m, y = day.day, day.month, day.year
+    sep = r"[-./_ ]"
+    return bool(re.search(rf"(?<!\d)0?{d}{sep}0?{m}{sep}(?:{y}|{y % 100:02d})(?!\d)", stem)
+                or re.search(rf"(?<!\d){y}{sep}0?{m}{sep}0?{d}(?!\d)", stem))
+
+
+_DATE_ONLY_PAREN = re.compile(r"\s*\(\s*\d{1,2}-\d{1,2}-\d{4}(?:\s*(?:&|to)\s*\d{1,2}-\d{1,2}-\d{4})*\s*\)")
+
+
+def dated_dt_name(name: str, days: list):
+    """
+    A DT file name with its drive test date(s) - 'X.xlsx' -> 'X (23-9-2026 & 29-9-2026).xlsx' - or None if the
+    name already has every day. A date-only '(d-m-yyyy)' tag (added before) is replaced by the full one.
+    """
+    tag = dt_days_tag(days)
+    stem, ext = os.path.splitext(name)
+    if not tag or all(_name_has_day(stem, d) for d in days):
+        return None
+    old_tags = list(_DATE_ONLY_PAREN.finditer(stem))
+    if old_tags:
+        m = old_tags[-1]
+        return f"{stem[:m.start()].rstrip()} ({tag}){stem[m.end():]}{ext}"
+    return f"{stem.rstrip()} ({tag}){ext}"
+
+
+def ensure_dt_dated(path: str, days=None):
+    """
+    Renames a Drive Test file on disk so its name has its drive test date(s). Returns (path, (old, new) or None);
+    the same path when nothing changed or the file can't be renamed (e.g. open in Excel).
+    """
+    if not path or not os.path.isfile(path):
+        return path, None
+    if days is None:
+        if score_dt_candidate(path) <= 0:  # not a Drive Test layout (picked by mistake?): never renamed
+            return path, None
+        days = dt_days(path)
+    new_name = dated_dt_name(os.path.basename(path), days)
+    if not new_name:
+        return path, None
+    folder = os.path.dirname(path)
+    stem, ext = os.path.splitext(new_name)
+    target, n = os.path.join(folder, new_name), 2
+    while os.path.exists(target):
+        target, n = os.path.join(folder, f"{stem} ({n}){ext}"), n + 1
+    for attempt in range(3):
+        try:
+            os.rename(path, target)
+            break
+        except OSError:
+            if attempt == 2:
+                return path, None  # open in Excel / being synced: keeps its name
+            gc.collect()  # a workbook read just before may still hold the file
+            time.sleep(0.3)
+    return target, (os.path.basename(path), os.path.basename(target))
 
 
 def subject_key(subject: str) -> str:
@@ -3811,6 +4318,31 @@ def find_existing_job_folder(subject: str):
     return None
 
 
+def mail_folder_paths() -> list:
+    """Outlook folders searched for job emails (config OUTLOOK 'mail_folders'; [] = the Inbox itself)."""
+    return config.OUTLOOK.get("mail_folders") or [config.OUTLOOK["inbox_subfolder"]]
+
+
+def mail_folders_text() -> str:
+    """'Inbox → KPIs  +  Inbox' for the window texts."""
+    return "  +  ".join(" → ".join(["Inbox"] + list(p)) for p in mail_folder_paths())
+
+
+def read_outlook_mails():
+    """(emails of every searched folder, newest first, each listed once, [folder labels]) - see list_mails_in."""
+    folders = outlook_mail.get_mail_folders(mail_folder_paths())
+    mails = outlook_mail.list_mails_in(folders, config.OUTLOOK["max_emails_scanned"])
+    return mails, [label for label, _ in folders]
+
+
+def job_mail_folders(job: dict) -> str:
+    """Folders a job's emails are in: 'KPIs', 'Inbox', 'KPIs + Inbox'."""
+    labels = []
+    for m in job["mails"]:
+        labels += [f for f in m.get("folders", []) if f not in labels]
+    return " + ".join(labels)
+
+
 def list_mail_jobs(mails: list) -> list:
     """
     Groups emails with attachments by subject (RE:/FW: ignored). Newest group first.
@@ -3826,6 +4358,12 @@ def list_mail_jobs(mails: list) -> list:
                                     "subject": m["subject"].strip(), "mails": [], "files": []})
         job["mails"].append(m)
         job["files"] += [a.FileName for a in atts]
+    # Only jobs with an email in a sub-folder (KPIs): a subject that is only in the Inbox is not listed, but
+    # Inbox emails of a listed job are part of it (e.g. a new reply not moved to KPIs yet)
+    subfolders = {" → ".join(p) for p in mail_folder_paths() if p}
+    if subfolders:
+        jobs = {k: j for k, j in jobs.items()
+                if any(f in subfolders for m in j["mails"] for f in m.get("folders", subfolders))}
     out = list(jobs.values())[: config.DOWNLOAD["max_jobs_listed"]]
     for job in out:
         job["existing"] = find_existing_job_folder(job["subject"])
@@ -3892,25 +4430,29 @@ def download_job(job: dict, progress=None, project_for=None) -> dict:
     try:
         # 1. Download everything to a temp folder (short paths), newest email first
         collected = []
+        n_att = sum(len(outlook_mail.real_attachments(m["item"])) for m in job["mails"]) or 1
         for i, m in enumerate(job["mails"]):
             for j, att in enumerate(outlook_mail.real_attachments(m["item"])):
                 name = att.FileName
-                if progress:
-                    progress(f"Downloading {name} ...")
+                if progress:  # progress(text, 0..1)
+                    progress(f"Downloading {len(collected) + 1} of {n_att}: {name}", 0.35 * len(collected) / n_att)
                 tmp_path = os.path.join(tmp, f"{i}_{j}{os.path.splitext(name)[1]}")
                 att.SaveAsFile(tmp_path)
                 collected.append({"name": name, "orig": name, "tmp": tmp_path, "sha1": _sha1(tmp_path),
                                   "received": m["received"], "order": len(collected)})
 
         # 2. Read each file: content fingerprint + (Excel) kind and date inside
-        for c in collected:
+        for k, c in enumerate(collected):
             if progress:
-                progress(f"Checking {c['name']} ...")
+                progress(f"Reading {k + 1} of {len(collected)}: {c['name']}", 0.35 + 0.35 * k / max(len(collected), 1))
             c["fp"] = content_fingerprint(c["tmp"])
             if os.path.splitext(c["name"])[1].lower() in (".xlsx", ".xls", ".xlsm"):
                 d = excel_details(c["tmp"])
                 c["kind"], c["year"], c["date"], c["start"] = d["kind"], d["year"], d["date"], d["start"]
                 c["tag"] = excel_date_tag(d)
+                if c["kind"] == "dt":  # every drive day: '23-9-2026 & 29-9-2026'
+                    c["days"] = dt_days(c["tmp"]) or ([d["date"]] if d["date"] is not None else [])
+                    c["tag"] = dt_days_tag(c["days"]) or c["tag"]
 
         # 2b. The job folder: the existing one, else <month>\<subject> [<USO project>]
         if project_for:
@@ -3943,7 +4485,7 @@ def download_job(job: dict, progress=None, project_for=None) -> dict:
             (skipped if c["path"] else new).append(c)
         if any(c["fp"] for c in new):  # content check only when needed (reading files is slow)
             if progress:
-                progress("Comparing with the files already in the folder ...")
+                progress("Comparing with the files already in the folder ...", 0.76)
             for p in in_folder.values():
                 fp = content_fingerprint(p)
                 if fp:
@@ -3953,11 +4495,17 @@ def download_job(job: dict, progress=None, project_for=None) -> dict:
             skipped += [c for c in new if c["path"]]
             new = [c for c in new if not c["path"]]
 
-        # 5a. Excel files with no year ordinal in their name get their dates: '(6-5-2026)' / '(2024-2025)'
+        # 5a. Drive Test files ALWAYS get their drive test date(s): '(6-5-2026)' / '(23-9-2026 & 29-9-2026)';
+        #     other Excel files with no year ordinal in their name get their dates: Weekly '(2024-2025)'
         dated = []
         for c in new:
             stem, ext = os.path.splitext(c["name"])
-            if c.get("tag") and not find_ordinal(stem) and f"({c['tag']})" not in stem:
+            if c.get("kind") == "dt":
+                name = dated_dt_name(c["name"], c.get("days"))
+                if name:
+                    c["name"] = name
+                    dated.append(c)
+            elif c.get("tag") and not find_ordinal(stem) and f"({c['tag']})" not in stem:
                 c["name"] = f"{stem.rstrip()} ({c['tag']}){ext}"
                 dated.append(c)
 
@@ -3984,10 +4532,18 @@ def download_job(job: dict, progress=None, project_for=None) -> dict:
         dated = [(c["orig"], c["name"]) for c in dated if not c.get("clash")]
 
         # 6. Copy into the job folder
+        if progress:
+            progress(f"Saving {len(new)} file(s) into the job folder ...", 0.84)
         for c in new:
             c["path"] = os.path.join(folder, c["name"])
             shutil.copyfile(c["tmp"], c["path"])
         saved = [c["name"] for c in new]
+        # Drive Test files already in the folder (sent before) get their date(s) too, if they don't have them
+        for c in skipped:
+            if c.get("kind") == "dt":
+                c["path"], change = ensure_dt_dated(c["path"], c.get("days"))
+                if change:
+                    dated.append(change)
         skipped = [c["orig"] for c in skipped]
 
         # Excel info for every file of this job now in the folder (newly saved or already there)
@@ -4506,6 +5062,7 @@ def generate_year(job: str, year: dict, kpi_src, final_src, kmz_src, word_path: 
         res["problems"] += problems
         res["notes"] += notes
         res["period_warnings"] = check_period_vs_weekly(res["final"], year.get("wk_start"), year.get("wk_end"))
+        res["wk"] = (year.get("wk_start"), year.get("wk_end"))
     for label, path in (("KPI report", res["kpi"]), ("Final report", res["final"])):
         if path and not res["problems"] and os.path.normcase(os.path.dirname(path)) != os.path.normcase(year_dir):
             res["problems"].append(f"{label} was saved in '{os.path.basename(os.path.dirname(path))}' "
@@ -5227,11 +5784,35 @@ class TelecomReportGUI:
                   padx=8, pady=3).pack(side="left")
         self.capture_queue = []  # multi-year: [{idx, kmz, png}] screenshots still to take
         self.dl_label = tk.Label(
-            dl_frame, text=f"Pick an email from Inbox → {' → '.join(config.OUTLOOK['inbox_subfolder'])}; its attachments "
+            dl_frame, text=f"Pick an email from {mail_folders_text()}; its attachments "
                            f"are saved to a new folder in {jobs_month_folder()} named after the subject, then loaded below.",
             fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=800
         )
         self.dl_label.pack(anchor="w", pady=(4, 0))
+        # The download result: section titles bigger and bold, thin lines between sections, colored marks
+        self.dl_report_frame = tk.Frame(dl_frame)
+        dl_scroll = tk.Scrollbar(self.dl_report_frame)
+        dl_scroll.pack(side="right", fill="y")
+        self.dl_report = tk.Text(self.dl_report_frame, wrap="word", font=("Segoe UI", 9), bg="#FBFCFD", relief="flat",
+                                 height=10, padx=8, pady=4, yscrollcommand=dl_scroll.set, cursor="arrow")
+        self.dl_report.pack(side="left", fill="both", expand=True)
+        dl_scroll.config(command=self.dl_report.yview)
+        for tag, opts in {
+            "top_ok": dict(font=("Segoe UI", 11, "bold"), foreground="#0F7B3F", spacing3=4),
+            "top_warn": dict(font=("Segoe UI", 11, "bold"), foreground="#B25900", spacing3=4),
+            "head": dict(font=("Segoe UI", 10, "bold"), foreground="#0F5C7E", spacing1=2, spacing3=3),
+            "head_warn": dict(font=("Segoe UI", 10, "bold"), foreground="#B25900", spacing1=2, spacing3=3,
+                              lmargin2=18),
+            "head_bad": dict(font=("Segoe UI", 10, "bold"), foreground="#C00000", spacing1=2, spacing3=3),
+            "item": dict(foreground="#333333", lmargin1=22, lmargin2=34),
+            "item_ok": dict(foreground="#0F7B3F", lmargin1=22, lmargin2=34),
+            "item_warn": dict(foreground="#B25900", lmargin1=22, lmargin2=34),
+            "item_bad": dict(foreground="#C00000", lmargin1=22, lmargin2=34),
+        }.items():
+            self.dl_report.tag_configure(tag, **opts)
+        self._dl_seps = []
+        self.dl_report.bind("<Configure>", lambda e: [s.config(width=max(e.width - 30, 100)) for s in self._dl_seps])
+        self.dl_report.config(state="disabled")
 
         file_frame = tk.LabelFrame(body, text="Step 1: Select Input & Template Files", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
         file_frame.pack(fill="x", padx=14, pady=(10, 4))
@@ -5319,6 +5900,16 @@ class TelecomReportGUI:
         preview_frame = tk.LabelFrame(body, text="Step 3: Live Extracted Metrics & Column Match Warnings", font=("Segoe UI", 10, "bold"), padx=10, pady=6)
         preview_frame.pack(fill="x", padx=14, pady=4)
 
+        self.metrics_data = None  # last loaded DT file's {path, metrics, flags, warnings} (big metrics window)
+        self.metrics_win = None
+        prev_top = tk.Frame(preview_frame)
+        prev_top.pack(fill="x", pady=(0, 4))
+        self.metrics_btn = tk.Button(prev_top, text="🔍  Open the metrics in a big window (colored by the thresholds)",
+                                     command=self.show_metrics_window, state="disabled", bg="#0F5C7E", fg="white",
+                                     font=("Segoe UI", 10, "bold"), padx=12, pady=3)
+        self.metrics_btn.pack(side="left")
+        tk.Label(prev_top, text="opens by itself when a Drive Test file is loaded", fg="#777777",
+                 font=("Segoe UI", 8, "italic")).pack(side="left", padx=10)
         self.preview_text = tk.Text(preview_frame, height=7, width=90, font=("Consolas", 9), bg="#F8F9FA", fg="#333333")
         self.preview_text.pack(fill="x", padx=2, pady=2)
         self.preview_text.insert(tk.END, "Browse a Drive Test report above to live-preview extracted KPI values here...")
@@ -5354,7 +5945,7 @@ class TelecomReportGUI:
             command=self.reply_by_email, padx=8, pady=3
         ).pack(anchor="w")
         self.mail_label = tk.Label(
-            mail_frame, text=f"Searches Inbox → {' → '.join(config.OUTLOOK['inbox_subfolder'])} for the latest email whose subject "
+            mail_frame, text=f"Searches {mail_folders_text()} for the latest email whose subject "
                              "matches this job folder's name. You review the reply and press Send yourself.",
             fg="#555555", font=("Segoe UI", 9), justify="left", anchor="w", wraplength=800
         )
@@ -5363,8 +5954,10 @@ class TelecomReportGUI:
         self.status_label = tk.Label(body, text="Ready. Select files to begin.", fg="#555555", font=("Segoe UI", 9))
         self.status_label.pack(pady=(4, 2))
 
+        run_row = tk.Frame(body)
+        run_row.pack(pady=(2, 10))
         self.run_btn = tk.Button(
-            body,
+            run_row,
             text="Generate Updated Word Report",
             command=self.run_pipeline,
             bg="#0F5C7E",
@@ -5373,7 +5966,17 @@ class TelecomReportGUI:
             padx=20,
             pady=6
         )
-        self.run_btn.pack(pady=(2, 10))
+        self.run_btn.pack(side="left")
+        # Reopens the last 'Report Complete' summary after it was closed
+        self.summary_btn = tk.Button(run_row, text="📋 Show Last Summary", command=self.show_last_summary,
+                                     font=("Segoe UI", 10), padx=10, pady=6, state="disabled")
+        self.summary_btn.pack(side="left", padx=(10, 0))
+        self.root._on_results_saved = lambda: self.summary_btn.config(state="normal")
+
+    def show_last_summary(self):
+        if LAST_RESULTS:
+            r = copy.deepcopy(LAST_RESULTS)
+            show_results_window(self.root, r["title"], r["sections"], r["footer"], r["intro"])
 
     # ---------- Google Earth ----------
     def open_custom_map(self):
@@ -5547,6 +6150,46 @@ class TelecomReportGUI:
         elif g["key"] in self.dt_sheet_vars and os.path.basename(self.dt_var.get()) in g["files"]:
             self.dt_sheet_vars[g["key"]].set(name)
 
+    def _hide_dl_report(self):
+        self.dl_report_frame.pack_forget()
+
+    def _show_dl_report(self, lines: list, append: bool = False):
+        """
+        Shows the download result lines in Step 0. Layout of the lines: the first one is the outcome; lines
+        indented 3 spaces are section titles (bigger, bold, a thin line above); deeper ones are their items.
+        ✓ green, ⚠ orange, ✗ red.
+        """
+        t = self.dl_report
+        t.config(state="normal")
+        if not append:
+            t.delete("1.0", tk.END)
+            self._dl_seps = []
+        first = not append
+        for line in lines:
+            content = line.strip()
+            if not content:
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            mark = content[:1]
+            if first:
+                tag = "top_warn" if any(l.strip().startswith(("⚠", "✗")) for l in lines) else "top_ok"
+                first = False
+            elif indent <= 3:  # a section title
+                if t.index("end-1c") != "1.0":
+                    sep = tk.Frame(t, height=1, bg="#C9D3DC", width=max(t.winfo_width() - 30, 600))
+                    self._dl_seps.append(sep)
+                    t.window_create(tk.END, window=sep, padx=4, pady=5)
+                    t.insert(tk.END, "\n")
+                tag = {"⚠": "head_warn", "✗": "head_bad"}.get(mark, "head")
+            else:
+                tag = {"✓": "item_ok", "⚠": "item_warn", "✗": "item_bad"}.get(mark, "item")
+            t.insert(tk.END, content + "\n", tag)
+        t.config(state="disabled")
+        self.dl_report_frame.pack(fill="x", pady=(4, 0))
+        t.update_idletasks()
+        n = t.count("1.0", "end", "displaylines")
+        t.config(height=min(max((n[0] if isinstance(n, tuple) else n or 10) + 1, 6), 30))
+
     def check_years_dialog(self):
         current = self.weekly_var.get().strip() or self.dt_var.get().strip()
         initial = os.path.dirname(current) if current else config.DOWNLOAD["jobs_root"]
@@ -5569,8 +6212,7 @@ class TelecomReportGUI:
         text = describe_plan(plan)
         if auto and (plan["error"] or len(plan["years"]) < 2):
             if plan["warnings"] and not plan["error"]:
-                self.dl_label.config(fg="#B25900", text=self.dl_label.cget("text") + "\n   Year plan:\n" +
-                                     "\n".join(f"   ⚠ {w}" for w in plan["warnings"]))
+                self._show_dl_report(["   ⚠ Year plan:"] + [f"      ⚠ {w}" for w in plan["warnings"]], append=True)
             self.status_label.config(text="Job loaded - check Step 1, then generate.", fg="green")
             return
         if plan["error"] and not plan["years"]:
@@ -5584,15 +6226,60 @@ class TelecomReportGUI:
 
         win = tk.Toplevel(self.root)
         win.title("Report Years Found")
-        win.geometry("820x480")
         win.transient(self.root)
         win.grab_set()
         n = len(plan["years"])
-        tk.Label(win, text=f"{n} report year(s) can be made from the files in:\n{folder}", justify="left",
-                 font=("Segoe UI", 10, "bold"), anchor="w").pack(fill="x", padx=10, pady=(8, 4))
-        box = tk.Text(win, font=("Segoe UI", 9), bg="#F8F9FA", wrap="word")
-        box.insert(tk.END, text + "\n\nEach year is made from the one before it (reports + .kmz). "
-                                  "Screenshots are taken at the end, one year at a time.")
+        win.geometry("900x660")
+        tk.Label(win, text=f"{n} report year(s) can be made", justify="left", fg="#0F5C7E",
+                 font=("Segoe UI", 14, "bold"), anchor="w").pack(fill="x", padx=12, pady=(10, 0))
+        tk.Label(win, text=f"from the files in:  {folder}", justify="left", fg="#555555",
+                 font=("Segoe UI", 9), anchor="w").pack(fill="x", padx=12, pady=(0, 6))
+        box = tk.Text(win, font=("Segoe UI", 10), bg="#FBFCFD", wrap="word", relief="flat", padx=10, pady=6,
+                      height=16)
+        for tag, opts in {
+            "head": dict(font=("Segoe UI", 11, "bold"), foreground="#0F5C7E", spacing1=2, spacing3=2),
+            "year": dict(font=("Segoe UI", 13, "bold"), foreground="#0F7B3F", spacing1=4, spacing3=4),
+            "item": dict(foreground="#333333", lmargin1=24, lmargin2=36, spacing1=1),
+            "warn_head": dict(font=("Segoe UI", 11, "bold"), foreground="#B25900", spacing1=2, spacing3=3),
+            "warn": dict(foreground="#B25900", lmargin1=12, lmargin2=30, spacing1=1),
+            "bad": dict(font=("Segoe UI", 11, "bold"), foreground="#C00000", spacing1=4),
+            "foot": dict(foreground="#666666", font=("Segoe UI", 9, "italic")),
+        }.items():
+            box.tag_configure(tag, **opts)
+        seps = []
+
+        def separator():
+            if box.index("end-1c") != "1.0":
+                sep = tk.Frame(box, height=1, bg="#C9D3DC", width=760)
+                seps.append(sep)
+                box.window_create(tk.END, window=sep, padx=2, pady=6)
+                box.insert(tk.END, "\n")
+        box.bind("<Configure>", lambda e: [s.config(width=max(e.width - 30, 100)) for s in seps])
+        warned = False
+        for line in text.split("\n"):
+            s = line.strip()
+            if not s:
+                continue
+            if s.startswith("→"):
+                separator()
+                box.insert(tk.END, ltr_text(s) + "\n", "year")
+            elif s.startswith("•"):
+                box.insert(tk.END, ltr_text(s) + "\n", "item")
+            elif s.startswith("⚠"):
+                if not warned:
+                    separator()
+                    box.insert(tk.END, f"⚠  Notes ({sum(1 for l in text.splitlines() if l.strip().startswith('⚠'))})\n",
+                               "warn_head")
+                    warned = True
+                box.insert(tk.END, ltr_text(s) + "\n", "warn")
+            elif s.startswith("✗"):
+                separator()
+                box.insert(tk.END, ltr_text(s) + "\n", "bad")
+            else:
+                box.insert(tk.END, ltr_text(s) + "\n", "head")
+        separator()
+        box.insert(tk.END, "Each year is made from the one before it (reports + .kmz). "
+                           "Screenshots are taken at the end, one year at a time.", "foot")
         box.config(state="disabled")
         box.pack(fill="both", expand=True, padx=10)
         btns = tk.Frame(win)
@@ -5676,7 +6363,9 @@ class TelecomReportGUI:
         self.status_label.config(text="Multi-year generation " + ("stopped - see the message." if failed else "done."),
                                  fg="red" if failed else "green")
         period_issue = self._show_period_warnings(
-            [(f"السنة {ordinals[r['idx']]}", w) for r in results for w in r["period_warnings"]])
+            [(f"السنة {ordinals[r['idx']]}", w, (r["final"], *r.get("wk", (None, None))))
+             for r in results for w in r["period_warnings"]])
+        self._apply_period_fix(sections)
         if period_issue and not failed:
             self.status_label.config(text="Multi-year generation done - but a PERIOD does not match the Weekly "
                                           "data (see the Period Mismatch window).", fg="#B25900")
@@ -5688,31 +6377,34 @@ class TelecomReportGUI:
 
     # ---------- Outlook: download a new job ----------
     def open_download_dialog(self):
+        self._hide_dl_report()
         self.dl_label.config(fg="#555555", text="Reading Outlook...")
         self.root.update_idletasks()
         try:
-            ol_folder = outlook_mail.get_inbox_subfolder(config.OUTLOOK["inbox_subfolder"])
-            jobs = list_mail_jobs(outlook_mail.list_mails(ol_folder, config.OUTLOOK["max_emails_scanned"]))
+            mails, labels = read_outlook_mails()
+            jobs = list_mail_jobs(mails)
         except outlook_mail.OutlookError as e:
             self.dl_label.config(fg="red", text=f"✗ {e}")
             messagebox.showerror("Outlook Error", str(e))
             return
         if not jobs:
-            self.dl_label.config(fg="#B25900", text=f"⚠ No emails with attachments in '{ol_folder.Name}'.")
+            self.dl_label.config(fg="#B25900", text=f"⚠ No emails with attachments in {' / '.join(labels)}.")
             return
         self.dl_label.config(fg="#555555", text=f"{len(jobs)} job(s) with attachments found - choose one.")
 
         win = tk.Toplevel(self.root)
         win.title("Download Job from Outlook")
-        win.geometry("900x520")
+        win.geometry("1040x540")
         win.transient(self.root)
         win.grab_set()
-        tk.Label(win, text=f"New folders are created in:  {jobs_month_folder()}", font=("Segoe UI", 9, "bold"),
+        tk.Label(win, text=f"Searched Outlook folders:  {'   +   '.join(labels)}        "
+                           f"New folders are created in:  {jobs_month_folder()}", font=("Segoe UI", 9, "bold"),
                  anchor="w").pack(fill="x", padx=10, pady=(8, 4))
 
-        cols = ("date", "subject", "emails", "files", "folder")
+        cols = ("date", "subject", "mailfolder", "emails", "files", "folder")
         tree = ttk.Treeview(win, columns=cols, show="headings", height=12, selectmode="browse")
-        for col, title, width, anchor in (("date", "Latest email", 115, "w"), ("subject", "Subject → folder name", 420, "e"),
+        for col, title, width, anchor in (("date", "Latest email", 130, "w"), ("subject", "Subject → folder name", 420, "e"),
+                                          ("mailfolder", "Mail folder", 130, "center"),
                                           ("emails", "Emails", 55, "center"), ("files", "Files", 45, "center"),
                                           ("folder", "Job folder", 200, "w")):
             tree.heading(col, text=title)
@@ -5721,7 +6413,7 @@ class TelecomReportGUI:
             status = (f"Exists: {os.path.basename(os.path.dirname(job['existing']))}\\… (add missing)"
                       if job["existing"] else "New")
             tree.insert("", "end", iid=str(i), values=(
-                f"{job['mails'][0]['received']:%d/%m/%Y %H:%M}", job["folder_name"],
+                f"{job['mails'][0]['received']:%d/%m/%Y %H:%M}", job["folder_name"], job_mail_folders(job),
                 len(job["mails"]), len(job["files"]), status))
         tree.pack(fill="both", expand=True, padx=10)
 
@@ -5735,7 +6427,9 @@ class TelecomReportGUI:
             job = jobs[int(sel[0])]
             lines = []
             for m in job["mails"]:
-                lines.append(f"✉ {m['received']:%d/%m/%Y %H:%M}  {m['subject'].strip()}  —  {m['sender']}")
+                where = " + ".join(m.get("folders") or [m.get("folder", "?")])
+                lines.append(f"✉ {m['received']:%d/%m/%Y %H:%M}  {m['subject'].strip()}  —  {m['sender']}"
+                             f"     📁 {where}")
                 lines += [f"      • {a.FileName}" for a in outlook_mail.real_attachments(m["item"])]
             if len(job["mails"]) > 1:
                 lines.append("ℹ Several emails share this subject: duplicate files are dropped (you'll be told which), "
@@ -5764,21 +6458,24 @@ class TelecomReportGUI:
         tree.focus("0")
 
     def download_job(self, job: dict):
-        def progress(text):
+        prog = ProgressWindow(self.root, f"Downloading: {job.get('folder_name', '')[:60]}")
+
+        def progress(text, value=None):
             self.dl_label.config(fg="#0F5C7E", text=text)
-            self.root.update_idletasks()
+            prog.step(text, value)
         found = {"lines": [], "place": None}
 
         def project_for(files):
-            progress("Looking up the project in the USO sheet...")
+            progress("Looking up the project in the USO sheet...", 0.72)
             found["lines"], found["place"] = self.lookup_project(None, job.get("subject", ""), files=files)
             return found["place"]["project"] if found["place"] else None
 
         try:
             res = download_job(job, progress, project_for)
-            progress("Checking the job folder...")
+            progress("Checking the job folder...", 0.9)
             checks = check_job_folder(res["folder"])
         except Exception as e:
+            prog.close()
             self.dl_label.config(fg="red", text=f"✗ Download failed: {e}")
             messagebox.showerror("Download Error", f"{e}\n\nDetails:\n{traceback.format_exc()}")
             return
@@ -5799,7 +6496,7 @@ class TelecomReportGUI:
             popup.append(f"{len(res['duplicates'])} duplicate attachment(s) were found and skipped:\n" + "\n".join(
                 f"  • {n}  (email {r:%d/%m/%Y}){'' if s == n else '  = ' + s}" for n, r, s in res["duplicates"]))
         if res.get("dated"):
-            lines.append("   ✎ No year in the name - the dates inside were added:")
+            lines.append("   ✎ Dates added to the file names (Drive Test: its drive day(s); Weekly: its years):")
             lines += [f"      • {old}  →  {new}" for old, new in res["dated"]]
         if res["renamed"]:
             lines.append("   ⚠ Same file name, different content - renamed to tell them apart:")
@@ -5826,7 +6523,7 @@ class TelecomReportGUI:
         if place and res["created"]:
             lines.append("   ✎ Folder named with the project")
         elif place:  # existing folder: add the project to its name
-            progress("Adding the project to the folder name...")
+            progress("Adding the project to the folder name...", 0.95)
             new, problem = tag_job_folder(res["folder"], place["project"])
             if problem:
                 lines.append(f"   ⚠ The project was not added to the folder name: {problem}")
@@ -5838,7 +6535,12 @@ class TelecomReportGUI:
                 lines.append(f"   ✎ Folder renamed with the project: {os.path.basename(new)}")
         missing = [text for ok, text in checks if not ok]
         warn = missing or any(line.startswith("   ⚠") for line in lines)
-        self.dl_label.config(fg="#B25900" if warn else "green", text="\n".join(lines))
+        prog.step("Done", 1.0)
+        prog.close()
+        self.dl_label.config(fg="#B25900" if warn else "green",
+                             text=f"Downloaded: {job.get('folder_name', '')}" + ("   -   ⚠ some things to check (orange)"
+                                                                                if warn else "   ✓"))
+        self._show_dl_report(lines)
         if popup:
             messagebox.showwarning("Download Notes", "\n\n".join(popup))
 
@@ -5965,13 +6667,12 @@ class TelecomReportGUI:
                 notes.append("No Drive Test file in the job folder - the KMZ is attached as received, no screenshot")
             self.mail_label.config(fg="#555555", text="Searching Outlook...")
             self.root.update_idletasks()
-            ol_folder = outlook_mail.get_inbox_subfolder(config.OUTLOOK["inbox_subfolder"])
-            mails = outlook_mail.list_mails(ol_folder, config.OUTLOOK["max_emails_scanned"])
+            mails, labels = read_outlook_mails()
             mail, score, match_note, closest = find_request_email(folder_name, mails)
 
             if mail is None:
                 near = "\n".join(f"   • {m['subject'].strip()}  ({s:.0%})" for s, m in closest) or "   (folder is empty)"
-                msg = (f"No email in '{ol_folder.Name}' matches the folder name:\n   {folder_name}\n\n"
+                msg = (f"No email in {' / '.join(labels)} matches the folder name:\n   {folder_name}\n\n"
                        f"Closest subjects:\n{near}\n\nRename the folder to match the subject and try again.")
                 self.mail_label.config(fg="red", text="✗ " + msg.replace("\n\n", "\n"))
                 messagebox.showwarning("Email Not Found", msg)
@@ -6014,7 +6715,8 @@ class TelecomReportGUI:
             domain_txt = " / ".join("@" + d.lstrip("@") for d in domains)
 
             lines = [f"✓ Reply-All opened for: \"{mail['subject'].strip()}\"",
-                     f"   from {mail['sender']} on {mail['received']:%d/%m/%Y %H:%M}  (match {score:.0%})",
+                     f"   from {mail['sender']} on {mail['received']:%d/%m/%Y %H:%M}  (match {score:.0%})"
+                     f"   📁 {' + '.join(mail.get('folders') or [mail.get('folder', '?')])}",
                      f"   Recipients ({domain_txt} only):"]
             lines += [f"      • {k}" for k in opened["kept"]] or ["      (none)"]
             lines.append(f"   Attached {len(attachments)} file(s):")
@@ -6267,26 +6969,110 @@ class TelecomReportGUI:
         self.final_only_btn.config(state="normal")
 
     def _show_period_warnings(self, items: list) -> bool:
-        """Own small window for final-report periods that do not match the Weekly data. items: [(label, text)]."""
+        """
+        Own window for final-report periods that do not match the Weekly data.
+        items: [(label, text)] or [(label, text, (final path, weekly start, weekly end))] - with the path/dates,
+        a button writes the Weekly dates into the final report instead.
+        Returns True if a mismatch is left; self.period_fixed = the changes made by that button.
+        """
+        self.period_fixed = []
         if not items:
             return False
         gap = config.FINAL_REPORT.get("period_max_gap_days", 7)
-        blocks = "\n\n".join(f"{label}\n{text}" for label, text in items)
-        messagebox.showwarning(
-            "Period Mismatch",
-            f"The final report (نهائي) period does not match the Weekly OSS data ({gap}+ days apart):\n\n"
-            f"{blocks}\n\nThe reports were still generated. Check the Weekly file (missing weeks?) "
-            f"or the period written in the final report.")
-        return True
+        fixes = {}
+        for it in items:
+            if len(it) > 2 and it[2] and it[2][0] and it[2][1] is not None and it[2][2] is not None:
+                fixes.setdefault(os.path.normcase(it[2][0]), it[2])
+
+        win = tk.Toplevel(self.root)
+        win.title("Period Mismatch")
+        win.transient(self.root)
+        win.resizable(False, False)
+        top = tk.Frame(win, padx=16, pady=12)
+        top.pack(fill="both", expand=True)
+        tk.Label(top, text="⚠", fg="#C62828", font=("Segoe UI", 26)).grid(row=0, column=0, rowspan=3, sticky="n",
+                                                                          padx=(0, 12))
+        tk.Label(top, justify="left", anchor="w", font=("Segoe UI", 10, "bold"), wraplength=560,
+                 text=f"The final report (نهائي) period does not match the Weekly OSS data "
+                      f"({gap}+ days apart):").grid(row=0, column=1, sticky="w")
+        blocks = "\n\n".join(f"{it[0]}\n{it[1]}" for it in items)
+        tk.Label(top, justify="left", anchor="w", font=("Segoe UI", 10), wraplength=560,
+                 text=ltr_text(blocks)).grid(row=1, column=1, sticky="w", pady=8)
+        dates = sorted({(_d(pd.Timestamp(s).date()), _d(pd.Timestamp(e).date())) for _, s, e in fixes.values()})
+        hint = ("The reports were still generated. Check the Weekly file (missing weeks?), or press the blue button "
+                f"to write the Weekly dates ({', '.join(f'{s} → {e}' for s, e in dates)}) into the final report "
+                f"instead." if fixes else
+                "The reports were still generated. Check the Weekly file (missing weeks?) or the period written in "
+                "the final report.")
+        tk.Label(top, justify="left", anchor="w", font=("Segoe UI", 9), fg="#555555", wraplength=560,
+                 text=hint).grid(row=2, column=1, sticky="w")
+
+        btns = tk.Frame(win, padx=16, pady=10)
+        btns.pack(fill="x")
+
+        def use_weekly():
+            done = []
+            for path, start, end in fixes.values():
+                try:
+                    changes = set_final_period(path, start, end)
+                except PermissionError:
+                    messagebox.showerror("File Is Open", f"Close this file in Word and press the button again:\n\n"
+                                                         f"{path}", parent=win)
+                    return
+                except Exception as e:
+                    messagebox.showerror("Period Not Changed", f"{os.path.basename(path)}:\n{e}", parent=win)
+                    return
+                done.append((path, changes))
+            self.period_fixed = done
+            win.destroy()
+
+        tk.Button(btns, text="Keep as it is", command=win.destroy, padx=12, width=12).pack(side="right")
+        if fixes:
+            tk.Button(btns, text="📅  Use the Weekly dates in the final report", command=use_weekly, padx=12,
+                      bg="#0F5C7E", fg="white", font=("Segoe UI", 10, "bold")).pack(side="right", padx=8)
+        win.bind("<Escape>", lambda e: win.destroy())
+        win.grab_set()
+        win.focus_set()
+        self.root.wait_window(win)
+        return not self.period_fixed
+
+    def _period_fix_items(self, only_path: str = None) -> list:
+        """Result lines for the periods changed by 'Use the Weekly dates' ([] if none)."""
+        out = []
+        for path, changes in getattr(self, "period_fixed", []):
+            if only_path and os.path.normcase(path) != os.path.normcase(only_path):
+                continue
+            out.append(("ok", f"Final report period set to the Weekly dates ({os.path.basename(path)})"))
+            out += [("change", f"Period: {c}") for c in changes] or [("warn", "No period found to change")]
+        return out
+
+    def _apply_period_fix(self, sections: list):
+        """After 'Use the Weekly dates': each section's 'period does not match' warning -> what was changed."""
+        left = {os.path.normcase(p): p for p, _ in getattr(self, "period_fixed", [])}
+        if not left:
+            return
+        for sec in sections:
+            if not any("Period Mismatch window" in t for _, t in sec["items"]):
+                continue
+            texts = " ".join(t for _, t in sec["items"])
+            mine = [k for k, p in left.items() if os.path.basename(p) in texts] or \
+                   ([next(iter(left))] if len(left) == 1 else [])
+            if not mine:
+                continue
+            sec["items"] = [it for it in sec["items"] if "Period Mismatch window" not in it[1]]
+            for k in mine:
+                sec["items"] += self._period_fix_items(left.pop(k))
+            if sec.get("state") != "fail":
+                sec["state"] = items_state(sec["items"])
+        for p in left.values():
+            sections[-1]["items"] += self._period_fix_items(p)
 
     def _kpi_deliveries(self, folder_name: str):
         """{year idx: info} of the emails that delivered each year's KPIs ({} + a note if Outlook fails)."""
         self.status_label.config(text="Reading the email thread for the date the KPIs arrived...", fg="#0F5C7E")
         self.root.update_idletasks()
         try:
-            ol_folder = outlook_mail.get_inbox_subfolder(config.OUTLOOK["inbox_subfolder"])
-            mails = outlook_mail.list_mails(ol_folder, config.OUTLOOK["max_emails_scanned"])
-            return find_kpi_delivery_dates(folder_name, mails)
+            return find_kpi_delivery_dates(folder_name, read_outlook_mails()[0])
         except Exception as e:
             return {}, [f"Could not read Outlook for the KPI email date ({e}) - the request dates were left highlighted"]
 
@@ -6315,7 +7101,7 @@ class TelecomReportGUI:
             period_text = ""
             if weekly and os.path.isfile(weekly):
                 wk = excel_details(weekly)
-                self.period_warnings = [(os.path.basename(saved), w)
+                self.period_warnings = [(os.path.basename(saved), w, (saved, wk["start"], wk["date"]))
                                         for w in check_period_vs_weekly(saved, wk["start"], wk["date"])]
                 if self.period_warnings:
                     period_text = "\n⚠ The period does not match the Weekly data (see the Period Mismatch window)"
@@ -6341,7 +7127,14 @@ class TelecomReportGUI:
                                  "Final report generated - but the PERIOD does not match the Weekly data." if period_issue
                                  else "Final report generated.",
                                  fg="red" if not ok else "#B25900" if period_issue else "green")
-        (messagebox.showinfo if ok else messagebox.showerror)("Final Report (نهائى)", summary)
+        fin = [it for it in result_items(summary) if not (it[0] == "label" and "saved to" in it[1])]
+        sections = [{"title": "Final report (نهائى)", "state": items_state(fin), "items": fin}]
+        self._apply_period_fix(sections)
+        n_warn = sum(1 for k, _ in sections[0]["items"] if k == "warn")
+        intro = ("⛔  Final report NOT generated / year check failed" if not ok else
+                 f"✓  Final report generated  -  ⚠ {n_warn} thing(s) to check (in red)" if n_warn else
+                 "✓  Final report generated")
+        show_results_window(self.root, "Final Report (نهائى)", sections, intro=intro)
 
     def try_find_previous_report(self, weekly_path: str):
         """Searches the Weekly file's folder for last year's 'مؤشرات الجودة' report containing the anchor phrase."""
@@ -6415,7 +7208,7 @@ class TelecomReportGUI:
         if self.load_dt_file(dt_path):
             self.dt_autofill_label.config(text="✓ Autofilled")
             self.status_label.config(
-                text=f"Drive Test report autofilled: {os.path.basename(dt_path)}", fg="green"
+                text=f"Drive Test report autofilled: {os.path.basename(self.dt_var.get())}", fg="green"
             )
 
     def browse_dt(self):
@@ -6426,8 +7219,91 @@ class TelecomReportGUI:
         self.set_no_dt_mode(False)
         self.load_dt_file(path)
 
+    def show_metrics_window(self):
+        """Step 3 in a big window: red flags, every threshold check (green ✓ / red ✗), all values, guesses."""
+        data = self.metrics_data
+        if not data:
+            return
+        win = self.metrics_win
+        if win is None or not win.winfo_exists():
+            win = self.metrics_win = tk.Toplevel(self.root)
+            win.geometry("1000x680")
+            win.configure(bg="white")
+            frame = tk.Frame(win, bg="white")
+            frame.pack(fill="both", expand=True, padx=12, pady=(12, 4))
+            scroll = tk.Scrollbar(frame)
+            scroll.pack(side="right", fill="y")
+            text = tk.Text(frame, wrap="word", font=("Segoe UI", 11), bg="white", relief="flat",
+                           yscrollcommand=scroll.set, padx=10, pady=6, spacing1=2, spacing3=2)
+            text.pack(side="left", fill="both", expand=True)
+            scroll.config(command=text.yview)
+            for tag, opts in {
+                "title": dict(font=("Segoe UI", 15, "bold"), foreground="#0F5C7E", spacing3=2),
+                "sub": dict(font=("Segoe UI", 10), foreground="#666666", spacing3=8),
+                "head": dict(font=("Segoe UI", 12, "bold"), foreground="#222222", spacing1=12, spacing3=4),
+                "flag": dict(font=("Segoe UI", 12, "bold"), foreground="#C00000", background="#FDECEC",
+                             lmargin1=8, lmargin2=30, spacing1=3, spacing3=3),
+                "ok": dict(foreground="#0F7B3F", font=("Segoe UI", 11, "bold")),
+                "bad": dict(foreground="#C00000", font=("Segoe UI", 11, "bold")),
+                "nodata": dict(foreground="#B25900", font=("Segoe UI", 11, "bold")),
+                "label": dict(foreground="#222222", lmargin1=8, lmargin2=8),
+                "rule": dict(foreground="#777777", font=("Segoe UI", 10)),
+                "value": dict(font=("Consolas", 11), foreground="#222222", lmargin1=8, lmargin2=8),
+                "warn": dict(foreground="#B25900", lmargin1=8, lmargin2=30),
+            }.items():
+                text.tag_configure(tag, **opts)
+            win.text = text
+            btns = tk.Frame(win, bg="white")
+            btns.pack(fill="x", padx=12, pady=(0, 10))
+            tk.Button(btns, text="Close", command=win.destroy, padx=14).pack(side="right")
+        text = win.text
+        name = os.path.basename(data["path"])
+        win.title(f"Drive Test metrics - {name}")
+        checks = metric_checks(data["metrics"])
+        n_bad = sum(1 for c in checks if c[3] is False) + len(data["flags"])
+
+        text.config(state="normal")
+        text.delete("1.0", tk.END)
+        text.insert(tk.END, f"Drive Test metrics  [{active_template()}]\n", "title")
+        text.insert(tk.END, f"{ltr_text(name)}\n", "sub")
+
+        def strip_file(s):  # the file name is in the title already
+            return re.sub(r"\s*\[[^\]]*\.xls[xm]?\]\s*$", "", s).replace(RED_FLAG + ":", "").strip()
+
+        if data["flags"]:
+            text.insert(tk.END, f"🚩  Red flags ({len(data['flags'])})\n", "head")
+            for f in data["flags"]:
+                text.insert(tk.END, f"🚩  {strip_file(f)}\n", "flag")
+        if checks:
+            text.insert(tk.END, "Thresholds (config.py)\n", "head")
+            for label, value, rule, ok in checks:
+                mark, tag = {True: ("✓", "ok"), False: ("✗", "bad"), None: ("?", "nodata")}[ok]
+                text.insert(tk.END, f"  {mark}  ", tag)
+                text.insert(tk.END, f"{label}:  ", "label")
+                text.insert(tk.END, value, tag)
+                text.insert(tk.END, f"      (limit {rule})\n", "rule")
+        text.insert(tk.END, "All extracted values\n", "head")
+        for line in describe_dt_metrics(data["metrics"]).splitlines()[1:]:
+            text.insert(tk.END, line + "\n", "value")
+        if data["warnings"]:
+            text.insert(tk.END, f"⚠  Guessed sheets / columns - please check ({len(data['warnings'])})\n", "head")
+            for w in data["warnings"]:
+                text.insert(tk.END, f"⚠  {ltr_text(strip_file(w))}\n", "warn")
+        text.insert(tk.END, "\n" + (f"✗  {n_bad} thing(s) above the thresholds" if n_bad
+                                    else "✓  Every value is within the thresholds") + "\n",
+                    "bad" if n_bad else "ok")
+        text.config(state="disabled")
+        win.deiconify()
+        win.lift()
+
     def load_dt_file(self, path: str, decide=True) -> bool:
-        """Loads a Drive Test file into the UI and live-previews its metrics. Returns True on success."""
+        """
+        Loads a Drive Test file into the UI and live-previews its metrics. Returns True on success.
+        A file whose name lacks its drive test date(s) is renamed first: 'X.xlsx' -> 'X (23-9-2026).xlsx'.
+        """
+        renamed = None
+        if decide:
+            path, renamed = ensure_dt_dated(path)
         try:
             xls = excel_file(path)
             sheets = xls.sheet_names
@@ -6457,6 +7333,11 @@ class TelecomReportGUI:
             self.preview_text.delete("1.0", tk.END)
             self.preview_text.insert(tk.END, preview_str)
             self.preview_text.config(state="disabled")
+            self.metrics_data = {"path": path, "metrics": metrics, "flags": flags,
+                                 "warnings": list(dict.fromkeys(warnings_list))}
+            self.metrics_btn.config(state="normal")
+            if decide or (self.metrics_win is not None and self.metrics_win.winfo_exists()):
+                self.root.after(50, self.show_metrics_window)  # pops up on a new file, refreshed if open
 
             if flags:
                 self.status_label.config(text=f"🚩 RED FLAG - {len(flags)} call rate(s) above "
@@ -6466,6 +7347,9 @@ class TelecomReportGUI:
                 self.status_label.config(text=f"Loaded with {len(set(warnings_list))} column fallback notice(s).", fg="#B25900")
             else:
                 self.status_label.config(text="Drive Test report loaded and live-previewed successfully.", fg="#0F5C7E")
+            if renamed:
+                self.status_label.config(text=self.status_label.cget("text")
+                                         + f"   ✎ Renamed with its drive date: {renamed[1]}")
             return True
 
         except ReportAutomationError as e:
@@ -6532,27 +7416,38 @@ class TelecomReportGUI:
         self.period_warnings = []
         if fr:
             fr.pop("saved_path", None)
-        if fr and (not os.path.exists(fr["output_path"]) or messagebox.askyesno(
-                "File Already Exists", f"This file already exists:\n\n{fr['output_path']}\n\nOverwrite it?")):
+        run_final = bool(fr) and (not os.path.exists(fr["output_path"]) or messagebox.askyesno(
+            "File Already Exists", f"This file already exists:\n\n{fr['output_path']}\n\nOverwrite it?"))
+        prog = ProgressWindow(self.root, "Generating the KPI report" + (" + final report" if run_final else ""))
+        if run_final:
+            prog.step("Updating the final report (نهائى)...", 0.02)
             self.status_label.config(text="Updating the final report (نهائى)...", fg="#0F5C7E")
             self.root.update_idletasks()
-            final_note = "\n\n" + self._run_final_report()
+            try:
+                final_note = "\n\n" + self._run_final_report()
+            except BaseException:
+                prog.close()
+                raise
 
         warnings_list = []
 
         try:
+            prog.step("Reading the Weekly OSS data...", 0.12)
             self.status_label.config(text=f"Generating {len(config.WEEKLY_CONFIG['charts'])} styled OSS charts "
                                           f"({active_template()})...", fg="#0F5C7E")
             self.root.update_idletasks()
-            image_map = generate_weekly_charts(weekly_path, selected_weekly_sheet, warnings_list, parent_root=self.root)
+            image_map = generate_weekly_charts(weekly_path, selected_weekly_sheet, warnings_list, parent_root=self.root,
+                                               progress=prog.span(0.15, 0.65 if not no_dt else 0.75))
 
             if no_dt:
                 text_map = {}  # the …_no_kpi template has no drive test placeholders
             else:
+                prog.step("Reading the Drive Test metrics...", 0.67)
                 self.status_label.config(text="Extracting Drive Test metrics...", fg="#0F5C7E")
                 self.root.update_idletasks()
                 text_map = extract_dt_metrics(dt_path, selected_dt_sheets, warnings_list, parent_root=self.root)
 
+            prog.step("Writing the Word report...", 0.8)
             self.status_label.config(text="Populating Word template...", fg="#0F5C7E")
             self.root.update_idletasks()
             year_changes = []
@@ -6563,6 +7458,7 @@ class TelecomReportGUI:
             else:
                 populate_word_template(word_path, output_path, text_map, image_map)
             # Year safety check: file name = text = 'Edited - السنة X' folder (wrong reports are moved out)
+            prog.step("Checking the year in the report and its folder...", 0.92)
             output_path, problems, notes = secure_report_folder(output_path)
             final_saved = fr.get("saved_path") if fr else None
             if final_saved and os.path.exists(final_saved) and not problems and \
@@ -6588,6 +7484,8 @@ class TelecomReportGUI:
                 fin = [it for it in result_items(final_note) if not (it[0] == "label" and "saved to" in it[1])]
                 sections.append({"title": "Final report (نهائى)", "state": items_state(fin), "items": fin})
             failed = any(sec["state"] == "fail" for sec in sections)
+            prog.step("Done", 1.0)
+            prog.close()
 
             if failed:
                 self.status_label.config(text="Generated - but the YEAR CHECK FAILED, see the message.", fg="red")
@@ -6600,6 +7498,7 @@ class TelecomReportGUI:
                 messagebox.showerror("🚩 RED FLAG - Drive Test calls",
                                      "\n\n".join(flags) + "\n\nThe report was generated - check these numbers.")
             period_issue = self._show_period_warnings(self.period_warnings if fr else [])
+            self._apply_period_fix(sections)
 
             n_warn = sum(1 for sec in sections for k, _ in sec["items"] if k == "warn")
             if n_warn:
@@ -6615,11 +7514,15 @@ class TelecomReportGUI:
             show_results_window(self.root, "Report Complete", sections, intro=intro)
 
         except ReportAutomationError as e:
+            prog.close()
             self.status_label.config(text="Failed: Data validation error.", fg="red")
             messagebox.showerror("Data / Configuration Error", f"{e}{final_note}")
         except Exception as e:
+            prog.close()
             self.status_label.config(text="Failed: Unexpected error.", fg="red")
             messagebox.showerror("Unexpected Error", f"{str(e)}\n\nDetails:\n{traceback.format_exc()}{final_note}")
+        finally:
+            prog.close()
 
 
 if __name__ == "__main__":

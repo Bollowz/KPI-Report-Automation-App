@@ -194,7 +194,8 @@ DT_CONFIG_2G_3G = {
     "thresholds": {
         "rx_min_dbm": -90.0,
         "polqa_min_mos": 2.8,
-        "red_flag_pct": 10.0          # 🚩 when call drops or call failures (blocks) are above this %
+        "red_flag_pct": 10.0,         # 🚩 when call drops or call failures (blocks) are above this %
+        "duplicate_event_seconds": 3.0  # the same call event again sooner than this = logged twice (glitch)
     },
     "placeholders": {
         "{{DT_ATTEMPTS}}": "attempts",
@@ -264,6 +265,8 @@ DT_CONFIG_2G_4G = {
         "polqa_min_mos": 1.6,         # % of samples below this
         "setup_max_sec": 15.0,        # % of call setups longer than this
         "same_call_seconds": 1.0,     # setup time rows this close together are the same call (you are told)
+        "min_call_seconds": 5.0,      # 🚩 ANOMALY: a 'drop' whose next attempt comes sooner than this after the setup
+        "duplicate_event_seconds": 3.0,  # the same call event again sooner than this = logged twice (glitch)
         "percentile": 10,             # HTTP DL / UL 10th percentile throughput
         # 'inclusive' = Excel PERCENTILE / PERCENTILE.INC, 'exclusive' = PERCENTILE.EXC
         "percentile_method": "inclusive",
@@ -364,6 +367,10 @@ GOOGLE_EARTH = {
 OUTLOOK = {
     # Inbox -> KPIs (add more names for deeper sub-folders, e.g. ["KPIs", "2026"])
     "inbox_subfolder": ["KPIs"],
+    # Every Outlook folder searched for job emails (download, reply, KPI dates): [] = the Inbox itself.
+    # An email that is in two of them (e.g. Inbox and KPIs) is used once and shows both folder names.
+    # Download list: only subjects with at least one email in a sub-folder (KPIs); Inbox-only ones are hidden.
+    "mail_folders": [["KPIs"], []],
     # Subject vs job-folder name (Arabic-normalized, RE:/FW: removed). The year ordinal must also match.
     "subject_fuzzy_cutoff": 0.85,
     # Optional: only consider emails whose sender name/address contains this text ("" = anyone)
