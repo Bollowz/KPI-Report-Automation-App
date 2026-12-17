@@ -8,12 +8,14 @@ Questions the logic asks mid-way (a column it cannot match, call events logged t
 window's QtAsker (main.ask_column / main.choose_call_counting).
 """
 import os
+import tempfile
 import traceback
 from dataclasses import dataclass, field
 
 import config
 import google_earth
 import main as core
+import outlook_mail
 
 AUTO = None  # the Auto choice for the output year and the report type
 
@@ -57,6 +59,7 @@ class Job:
     result: dict = None         # last Generate run: {title, intro, sections} (tkinter show_results_window)
     period_warnings: list = field(default_factory=list)  # final-report periods that do not match the Weekly data
     period_fixed: list = field(default_factory=list)     # [(final path, changes)] after 'Use the Weekly dates'
+    reply_notice: Notice = None  # result of the last 'Open Reply-All'
 
     # ---------- small helpers ----------
     @property
@@ -90,7 +93,7 @@ def load_weekly(job: Job, path: str, dt_path: str = None):
         job.errors.append(("File Read Error", f"Could not read sheets:\n{e}"))
         return
     job.weekly = path
-    job.result, job.ge_notice = None, None  # the last job's results
+    job.result, job.ge_notice, job.reply_notice = None, None, None  # the last job's results
     job.weekly_sheets = list(sheets)
     job.weekly_sheet = core.match_sheet(sheets, "WEEKLY_CONFIG", "sheet_name")[0]
     find_previous_report(job)  # last year's KPI report decides the report type (2G-3G / 2G-4G)
@@ -954,3 +957,154 @@ def generate_state(job: Job) -> tuple:
         n = sum(1 for sec in r["sections"] for k, _ in sec["items"] if k == "warn")
         return ("check", f"Generated - {n} to check") if n else ("done", "Generated")
     return ("pending", "Ready to generate") if generate_ready(job)[0] else ("pending", "KPI + final report")
+
+
+# ---------- Reply (tkinter reply_by_email) ----------
+def reply_folder(job: Job) -> str:
+    """The job folder the reply is for: the Weekly (or Drive Test) file's folder, '' if none."""
+    src = job.weekly.strip() or job.dt.strip()
+    return os.path.dirname(os.path.abspath(src)) if src and os.path.isfile(src) else ""
+
+
+def reply_no_dt(job: Job) -> bool:
+    """No drive test: ticked, or no DT file loaded / next to the Weekly file (tkinter reply_by_email)."""
+    src = job.weekly.strip() or job.dt.strip()
+    dt = job.dt.strip()
+    return core.no_dt_mode() or not ((dt and os.path.isfile(dt)) or core.find_dt_file_near(src)[0])
+
+
+def reply_preview(job: Job) -> dict:
+    """What would be attached, without Outlook: {files {label: path or None}, notes, years, no_dt} or {}."""
+    folder = reply_folder(job)
+    if not folder:
+        return {}
+    try:
+        no_dt = reply_no_dt(job)
+        files, notes = core.find_reply_attachments(folder, no_dt=no_dt)
+        years = core.find_year_deliverables(folder)
+    except Exception as e:
+        return {"error": str(e)}
+    return {"files": files, "notes": notes, "years": years, "no_dt": no_dt}
+
+
+def _reply_lines(lines: list) -> list:
+    out = []
+    for t in lines:
+        s = t.strip()
+        out.append(("out" if s.startswith("✓") else "warn" if s.startswith("⚠") else "new" if s.startswith("→")
+                    else "bad" if s.startswith("✗") else "note" if s.startswith("ℹ") else "detail", t))
+    return out
+
+
+def reply_by_email(job: Job):
+    """tkinter reply_by_email: finds the request email in Outlook and opens a Reply-All with the deliverables."""
+    src = job.weekly.strip() or job.dt.strip()
+    if not src or not os.path.isfile(src):
+        job.errors.append(("No Job Folder", "Please select the Weekly OSS (or Drive Test) file first - "
+                                            "its folder is the job folder."))
+        return
+    folder = os.path.dirname(os.path.abspath(src))
+    folder_name = os.path.basename(folder)
+    try:
+        dt = job.dt.strip()
+        no_dt = core.no_dt_mode() or not ((dt and os.path.isfile(dt)) or core.find_dt_file_near(src)[0])
+        files, notes = core.find_reply_attachments(folder, no_dt=no_dt)
+        if no_dt and not core.no_dt_mode():
+            notes.append("No Drive Test file in the job folder - the KMZ is attached as received, no screenshot")
+        _ask(job, "progress", "Searching Outlook...", None)
+        mails, labels = core.read_outlook_mails()
+        mail, score, match_note, closest = core.find_request_email(folder_name, mails)
+
+        if mail is None:
+            near = "\n".join(f"   • {m['subject'].strip()}  ({s:.0%})" for s, m in closest) or "   (folder is empty)"
+            msg = (f"No email in {' / '.join(labels)} matches the folder name:\n   {folder_name}\n\n"
+                   f"Closest subjects:\n{near}\n\nRename the folder to match the subject and try again.")
+            job.reply_notice = Notice("warn", "Email not found", "", _reply_lines(
+                [f"✗ No email in {' / '.join(labels)} matches the folder name:", f"   {folder_name}",
+                 "   Closest subjects:"] + ["   " + line for line in near.splitlines()]
+                + ["→ Rename the folder to match the subject and try again."]))
+            job.status = ("Email not found in Outlook.", "warn")
+            _ask(job, "show_warning", "Email Not Found", msg)
+            return
+
+        years = core.find_year_deliverables(folder)
+        ordinals = config.PREVIOUS_REPORT["ordinals"]
+        if years:  # several report years: one .zip per year
+            missing = [f"السنة {ordinals[idx]}: {label}" for idx, _, found, _ in years
+                       for label, path in found.items() if not path]
+            notes = [f"السنة {ordinals[idx]}: {n}" for idx, _, _, ns in years for n in ns]
+            listing = "\n".join(f"   • السنة {ordinals[idx]} ({sum(1 for p in found.values() if p)} files) "
+                                f"from '{os.path.basename(d)}'" for idx, d, found, _ in years)
+            if not _ask(job, "ask_yes_no", "Several Report Years",
+                        f"This job has {len(years)} report years - each one will be attached as its own .zip:\n\n"
+                        f"{listing}\n\nContinue?", default=False):
+                job.reply_notice = Notice("check", "Cancelled", "Nothing was opened.")
+                job.status = ("Reply cancelled.", "check")
+                return
+        else:
+            missing = [label for label, path in files.items() if not path]
+        if missing and not _ask(job, "ask_yes_no", "Missing Files",
+                                "These files were not found in the job folder:\n\n"
+                                + "\n".join(f"   • {m}" for m in missing)
+                                + "\n\nOpen the Reply-All anyway with the files that were found?", default=False):
+            job.reply_notice = Notice("check", "Cancelled", "Missing: " + ", ".join(missing))
+            job.status = ("Reply cancelled - files missing.", "check")
+            return
+
+        subject = core.strip_mail_prefixes(mail["subject"])
+        body_text = (config.OUTLOOK["reply_body"]
+                     .replace("{folder_name}", core.job_base_name(folder)).replace("{subject}", subject))
+        if years:
+            zip_dir = tempfile.mkdtemp(prefix="kpi_zip_")  # Outlook copies the files when attaching
+            attachments = [core.zip_year_folder(folder, idx, [p for p in found.values() if p], zip_dir)
+                           for idx, _, found, _ in years if any(found.values())]
+        else:
+            attachments = [p for p in files.values() if p]
+        domains = config.OUTLOOK.get("allowed_reply_domains") or ["tra.gov.eg"]  # never send outside
+        opened = outlook_mail.open_reply_all(mail["item"], attachments, body_text, allowed_domains=domains,
+                                             to_only=config.OUTLOOK.get("reply_to_only") or None)
+        domain_txt = " / ".join("@" + d.lstrip("@") for d in domains)
+
+        lines = [f"✓ Reply-All opened for: \"{mail['subject'].strip()}\"",
+                 f"   from {mail['sender']} on {mail['received']:%d/%m/%Y %H:%M}  (match {score:.0%})"
+                 f"   📁 {' + '.join(mail.get('folders') or [mail.get('folder', '?')])}",
+                 f"   Recipients ({domain_txt} only):"]
+        lines += [f"      • {k}" for k in opened["kept"]] or ["      (none)"]
+        lines.append(f"   Attached {len(attachments)} file(s):")
+        lines += [f"      • {os.path.basename(p)}" for p in attachments]
+        warn = ([match_note] if match_note else []) + notes + ([f"Missing: {', '.join(missing)}"] if missing else [])
+        warn += [n for n in opened.get("notes", []) if "not added" in n]
+        lines[2:2] = [f"   ℹ {n}" for n in opened.get("notes", []) if "not added" not in n]
+        if opened["removed"]:
+            warn.append(f"Removed {len(opened['removed'])} recipient(s) outside {domain_txt}: "
+                        + ", ".join(opened["removed"]))
+        if not opened["kept"]:
+            warn.append(f"No {domain_txt} recipient is left - add the recipients yourself before sending")
+        if opened["removed"] or not opened["kept"]:
+            _ask(job, "show_warning", "Recipients Checked",
+                 (f"Removed from the reply (not {domain_txt}):\n" + "\n".join(f"   ✗ {r}" for r in opened["removed"])
+                  + "\n\n" if opened["removed"] else "")
+                 + ("Kept:\n" + "\n".join(f"   ✓ {k}" for k in opened["kept"]) if opened["kept"]
+                    else f"No {domain_txt} recipient is left - add the recipients yourself before sending."))
+        lines += [f"⚠ {w}" for w in warn]
+        lines.append("→ Review the email in Outlook and press Send.")
+        job.reply_notice = Notice("check" if warn else "ok", "Reply-All opened in Outlook", "",
+                                  _reply_lines(lines))
+        job.status = ("Reply-All opened - review it in Outlook and press Send.", "check" if warn else "ok")
+    except outlook_mail.OutlookError as e:
+        job.reply_notice = Notice("warn", "Outlook error", "", _reply_lines([f"✗ {e}"]))
+        job.status = ("Outlook error.", "warn")
+        _ask(job, "show_error", "Outlook Error", str(e))
+    except Exception as e:
+        job.reply_notice = Notice("warn", "Outlook error", "", _reply_lines([f"✗ {e}"]))
+        job.status = ("Outlook error.", "warn")
+        _ask(job, "show_error", "Outlook Error", f"{e}\n\nDetails:\n{traceback.format_exc()}")
+
+
+def reply_state(job: Job) -> tuple:
+    """Sidebar status of the Reply step."""
+    n = job.reply_notice
+    if n is None:
+        return "pending", "Outlook Reply-All"
+    return {"ok": ("done", "Reply-All opened"), "check": ("check", n.title),
+            "warn": ("fail", n.title)}.get(n.kind, ("pending", "Outlook Reply-All"))

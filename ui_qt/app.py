@@ -20,6 +20,7 @@ from .dialogs import QtAsker
 from .files_step import FilesPage
 from .ge_step import GoogleEarthPage
 from .generate_step import GeneratePage
+from .reply_step import ReplyPage
 from .metrics_step import MetricsPage
 from .sheets_step import SheetsPage
 from .theme import build_qss, ltr, ui_font_family
@@ -34,8 +35,8 @@ STEPS = [  # (name, hint before anything is done)
     ("Generate", "KPI + final report"),
     ("Reply", "Outlook Reply-All"),
 ]
-FILES, SHEETS, METRICS, GOOGLE_EARTH, GENERATE = 1, 2, 3, 4, 5
-PORTED = (FILES, SHEETS, METRICS, GOOGLE_EARTH, GENERATE)
+FILES, SHEETS, METRICS, GOOGLE_EARTH, GENERATE, REPLY = 1, 2, 3, 4, 5, 6
+PORTED = (FILES, SHEETS, METRICS, GOOGLE_EARTH, GENERATE, REPLY)
 
 
 # ---------------------------------------------------------------- background work
@@ -244,6 +245,9 @@ class MainWindow(QMainWindow):
             elif i == GENERATE:
                 self.generate = GeneratePage(self.job, self.run)
                 self.stack.addWidget(self.generate)
+            elif i == REPLY:
+                self.reply = ReplyPage(self.job, self.run)
+                self.stack.addWidget(self.reply)
             else:
                 self.stack.addWidget(not_ported_page(name))
         self.select(FILES)
@@ -338,6 +342,7 @@ class MainWindow(QMainWindow):
         self.steps[METRICS].set_status(*jobs.metrics_state(self.job))
         self.steps[GOOGLE_EARTH].set_status(*jobs.ge_state(self.job))
         self.steps[GENERATE].set_status(*jobs.generate_state(self.job))
+        self.steps[REPLY].set_status(*jobs.reply_state(self.job))
 
     def sheet_picked(self, row: dict):
         """A sheet was picked in the Sheets step: a Drive Test sheet re-reads the metrics."""
@@ -352,6 +357,7 @@ class MainWindow(QMainWindow):
         self.metrics.refresh()
         self.ge.refresh()
         self.generate.refresh()
+        self.reply.refresh()
         self.header.show_job(self.job)
         self.show_states()
         text, kind = self.job.status

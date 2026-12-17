@@ -332,6 +332,9 @@ class QtAsker(QObject):
     def ask_yes_no(self, title: str, text: str) -> bool:
         return self._call(lambda: QMessageBox.question(self.window, title, text) == QMessageBox.Yes)
 
+    def show_warning(self, title: str, text: str):
+        self._call(lambda: QMessageBox.warning(self.window, title, text))
+
     def show_error(self, title: str, text: str):
         self._call(lambda: QMessageBox.critical(self.window, title, text))
 
