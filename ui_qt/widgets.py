@@ -2,13 +2,20 @@
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, Qt, Property
 from PySide6.QtGui import QColor, QPainter, QPainterPath
 from PySide6.QtWidgets import (
-    QAbstractButton, QButtonGroup, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QPushButton,
+    QAbstractButton, QButtonGroup, QComboBox, QFrame, QGraphicsDropShadowEffect, QHBoxLayout, QLabel, QPushButton,
     QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from .theme import INK, LINE, MUTED, PRIMARY, SEVERITY, ltr
 
 # ---------------------------------------------------------------- small helpers
+class NoWheelCombo(QComboBox):
+    """The mouse wheel scrolls the page it is in, never silently changes a choice (as in the tkinter window)."""
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 def shadow(widget: QWidget, blur: int = 22, dy: int = 3, alpha: int = 22) -> QWidget:
     effect = QGraphicsDropShadowEffect(widget)
     effect.setBlurRadius(blur)

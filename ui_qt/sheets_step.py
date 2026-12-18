@@ -1,12 +1,12 @@
 """Sheets step: which sheet of the Weekly file and of the Drive Test file holds each part of the data."""
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QComboBox, QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QVBoxLayout, QWidget
 
 import main as core
 
 from . import job as jobs
 from .theme import ltr
-from .widgets import SeverityCard, card, label, page_shell, pill, set_prop
+from .widgets import NoWheelCombo, SeverityCard, card, label, page_shell, pill, set_prop
 
 STATE_PILLS = {  # state -> (pill kind, text)
     "known": ("ok", "✓ Known name"),
@@ -32,7 +32,7 @@ class SheetRow(QWidget):
         self.state = pill("", "ok")
         top.addWidget(self.state)
         lay.addLayout(top)
-        self.combo = QComboBox()
+        self.combo = NoWheelCombo()
         self.combo.setMinimumWidth(240)
         self.combo.activated.connect(lambda i: on_pick(self.row, self.combo.itemData(i)))
         lay.addWidget(self.combo)

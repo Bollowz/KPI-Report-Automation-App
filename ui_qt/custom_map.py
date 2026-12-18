@@ -21,14 +21,13 @@ import config
 import google_earth
 import main as core
 
-from .dialogs import _NoWheelCombo
 from .theme import ltr
-from .widgets import SeverityCard, card, label, set_prop, shadow
+from .widgets import NoWheelCombo, SeverityCard, card, label, set_prop, shadow
 
 QUARTILES = "Quartiles of the data"
 
 
-class ValueCombo(_NoWheelCombo):
+class ValueCombo(NoWheelCombo):
     """A read-only choice list whose items are shown bidi-safe (Arabic sheet / column names) but read back raw."""
 
     def __init__(self, min_width: int = 0):

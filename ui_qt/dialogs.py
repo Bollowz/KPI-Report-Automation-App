@@ -9,7 +9,7 @@ import threading
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QMessageBox, QPushButton, QScrollArea,
+    QApplication, QCheckBox, QDialog, QFileDialog, QHBoxLayout, QMessageBox, QPushButton, QScrollArea,
     QVBoxLayout, QWidget,
 )
 
@@ -19,7 +19,7 @@ import config
 import main as core
 
 from .theme import ltr
-from .widgets import SeverityCard, card, label, shadow
+from .widgets import NoWheelCombo, SeverityCard, card, label, shadow
 
 
 class _Dialog(QDialog):
@@ -49,7 +49,7 @@ class ColumnDialog(_Dialog):
                    ("detail", f"Metric: '{metric_key}'   (tried: {', '.join(map(str, aliases_tried))})")]))
         box, bl = card()
         bl.addWidget(label("Choose the column from this sheet:", "fieldLabel"))
-        self.combo = QComboBox()
+        self.combo = NoWheelCombo()
         bl.addWidget(self.combo)
         self.show_all = QCheckBox("Show 'Unnamed' columns")
         self.show_all.toggled.connect(self._fill)
@@ -122,13 +122,6 @@ class CallCountingDialog(_Dialog):
         self.accept()
 
 
-class _NoWheelCombo(QComboBox):
-    """The mouse wheel scrolls the list it is in, never silently changes a choice (as in the tkinter window)."""
-
-    def wheelEvent(self, event):
-        event.ignore()
-
-
 class ReviewDialog(_Dialog):
     """'Confirm New Sheet / Column Names' (main.review_match_guesses): keep each guess or pick the right name."""
 
@@ -157,7 +150,7 @@ class ReviewDialog(_Dialog):
             lead = label("Suggested →" if g["guess"] else "No match found - pick one →", "fieldLabel")
             lead.setStyleSheet(f"color: {'#B25900' if g['guess'] else '#C62828'};")
             row.addWidget(lead)
-            combo = _NoWheelCombo()
+            combo = NoWheelCombo()
             combo.setFocusPolicy(Qt.StrongFocus)
             if not g["guess"]:
                 combo.addItem("", "")

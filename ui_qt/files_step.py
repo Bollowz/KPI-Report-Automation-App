@@ -4,7 +4,7 @@ import os
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QButtonGroup, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QPushButton, QSizePolicy, QVBoxLayout,
+    QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QPushButton, QSizePolicy, QVBoxLayout,
     QWidget,
 )
 
@@ -13,7 +13,7 @@ import main as core
 
 from . import job as jobs
 from .theme import ltr
-from .widgets import SeverityCard, ToggleSwitch, card, divider, label, page_shell, pill, set_prop
+from .widgets import NoWheelCombo, SeverityCard, ToggleSwitch, card, divider, label, page_shell, pill, set_prop
 
 
 class FileRow(QWidget):
@@ -147,7 +147,7 @@ class FilesPage(QWidget):
         grid.setColumnMinimumWidth(0, 120)
         grid.setColumnStretch(0, 0)
         grid.addWidget(fixed_width(label("Output year", "fieldLabel"), 120), 0, 0)
-        self.year_combo = QComboBox()
+        self.year_combo = NoWheelCombo()
         self.year_combo.addItem("Auto (next year)", jobs.AUTO)
         for i, name in enumerate(config.PREVIOUS_REPORT["ordinals"]):
             self.year_combo.addItem(ltr(f"السنة {name}"), i)
